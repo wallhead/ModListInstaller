@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -103,6 +104,28 @@ struct Fixture {
 
 const std::vector<fs::path> kDeletions{L"mods\\Retired Mod", L"Stock Game\\Data\\obsolete.ini", L"missing.ini"};
 
+class HeldFixtureFile {
+public:
+  HeldFixtureFile(const fs::path& path, DWORD share)
+      : handle_(CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr)) {
+    Require(handle_ != INVALID_HANDLE_VALUE, "Cannot hold the fixture file open");
+  }
+  ~HeldFixtureFile() { Close(); }
+  HeldFixtureFile(const HeldFixtureFile&) = delete;
+  HeldFixtureFile& operator=(const HeldFixtureFile&) = delete;
+
+  void Close() {
+    if (handle_ != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle_);
+      handle_ = INVALID_HANDLE_VALUE;
+    }
+  }
+
+private:
+  HANDLE handle_;
+};
+
 void ParseQuotedPaths() {
   const auto paths = ParsePatchDeleteList(
       "\"\\mods\\2K Horse Shoulder Harness\\textures\\horse.dds\"\r\n"
@@ -186,6 +209,85 @@ void RestoreWhenExtractionFails() {
   Require(!result.succeeded && result.detail.find("simulated 7-Zip failure") != std::string::npos, result.detail);
   f.BaselineIntact();
   Require(!fs::exists(f.root / kWorkFolder), "Rollback left staging behind");
+}
+
+void BackUpAnOpenDirectoryFileByFile(bool failExtraction) {
+  Fixture f;
+  const fs::path mod = L"mods\\Retired Mod";
+  const auto oldFile = mod / L"textures\\old.dds";
+  const auto empty = mod / L"empty\\nested";
+  fs::create_directories(f.root / empty);
+  HeldFixtureFile reader(f.root / oldFile, FILE_SHARE_READ | FILE_SHARE_DELETE);
+  auto ticket = f.Target();
+  const auto before = ticket->Inspect(mod);
+  Require(before.ok() && before.value(), "Cannot record the original mod directory identity");
+
+  bool extracted = false;
+  const auto result = ApplyPatchTransaction(*ticket, kDeletions, [&](const fs::path& output) {
+    extracted = true;
+    Require(!fs::exists(f.root / mod), "Extraction began before the old mod was fully moved");
+    const auto recovery = Get(f.root / kWorkFolder / L"recovery.txt");
+    Require(recovery.find("MOVE\tmods/Retired Mod/textures/old.dds\t") != std::string::npos,
+            "Recovery log omitted the individual file move");
+    if (failExtraction) return Result<void>::Error("fixture extraction failed after directory fallback");
+    reader.Close();
+    Put(output / mod / L"new.ini", "replacement");
+    return Result<void>::Ok();
+  });
+  Require(extracted, "An open, delete-sharing descendant blocked extraction: " + result.detail);
+  Require(result.recoveryFolder.empty() && !fs::exists(f.root / kWorkFolder), result.detail);
+  if (failExtraction) {
+    Require(!result.succeeded && result.detail == "fixture extraction failed after directory fallback", result.detail);
+    f.BaselineIntact();
+    Require(fs::is_directory(f.root / empty), "Rollback lost empty directories");
+    const auto restored = ticket->Inspect(mod);
+    Require(restored.ok() && restored.value() == before.value(), "Rollback replaced the directory rather than restoring it");
+  } else {
+    Require(result.succeeded, result.detail);
+    Require(Get(f.root / mod / L"new.ini") == "replacement", "Replacement mod was not installed");
+    Require(!fs::exists(f.root / oldFile) && !fs::exists(f.root / empty), "Obsolete mod contents survived");
+  }
+  Require(Get(f.root / L"profiles\\V5.4 NO-LORE\\saves\\keep.ess") == "unrelated save", "Unlisted save changed");
+}
+
+void RollBackOnLockedChildDuringDirectoryFallback() {
+  Fixture f;
+  const auto sibling = f.root / L"mods\\Retired Mod\\z-original.ini";
+  Put(sibling, "unlocked original");
+  HeldFixtureFile reader(f.root / L"mods\\Retired Mod\\textures\\old.dds", FILE_SHARE_READ);
+  auto ticket = f.Target();
+  bool extracted = false;
+  const auto result = ApplyPatchTransaction(*ticket, kDeletions, [&](const fs::path&) {
+    extracted = true;
+    return Result<void>::Ok();
+  });
+  Require(!result.succeeded && !extracted, "A locked obsolete file did not stop the patch");
+  Require(result.detail.find("textures\\old.dds") != std::string::npos,
+          "The failure did not identify the locked child: " + result.detail);
+  f.BaselineIntact();
+  Require(Get(sibling) == "unlocked original", "Rollback lost a sibling of the locked file");
+  Require(result.recoveryFolder.empty() && !fs::exists(f.root / kWorkFolder), result.detail);
+}
+
+void PreserveNewFilesDuringDirectoryFallback() {
+  Fixture f;
+  const auto lateFile = f.root / L"mods\\Retired Mod\\new-since-planning.ini";
+  HeldFixtureFile reader(f.root / L"mods\\Retired Mod\\textures\\old.dds", FILE_SHARE_READ | FILE_SHARE_DELETE);
+  auto ticket = f.Target();
+  bool extracted = false;
+  PatchOptions options;
+  options.log = [&](std::string_view line) {
+    if (line.starts_with("Folder move blocked")) Put(lateFile, "added by another application");
+  };
+  const auto result = ApplyPatchTransaction(*ticket, kDeletions, [&](const fs::path&) {
+    extracted = true;
+    return Result<void>::Ok();
+  }, options);
+  Require(!result.succeeded && !extracted, "Patch accepted a directory that changed during removal");
+  Require(result.detail.find("Directory is not empty") != std::string::npos, result.detail);
+  f.BaselineIntact();
+  Require(Get(lateFile) == "added by another application", "The unplanned file was removed");
+  Require(result.recoveryFolder.empty() && !fs::exists(f.root / kWorkFolder), result.detail);
 }
 
 void RestoreWhenReplacementIsLocked() {
@@ -338,9 +440,16 @@ int wmain(int argc, wchar_t** argv) {
       auto log = PatchLogFile::Open(*ticket.value());
       Require(log.ok(), log.error());
       bool saved = true;
+      bool usedFallback = false;
+      std::optional<HeldFixtureFile> reader;
+      if (mode.empty()) {
+        reader.emplace(f.root / L"mods\\Retired Mod\\textures\\old.dds", FILE_SHARE_READ | FILE_SHARE_DELETE);
+      }
       PatchOptions options;
       options.progress = [](int percent, const std::string& status) { std::cout << percent << "% " << status << '\n'; };
       options.log = [&](std::string_view line) {
+        if (line.starts_with("Folder move blocked")) usedFallback = true;
+        if (reader && line == "Verifying and unpacking the patch") reader->Close();
         std::cout << "LOG " << line << '\n';
         if (!log.value()->Append(line)) saved = false;
       };
@@ -354,6 +463,7 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "PASS bad package rejected: " << result.detail << '\n';
       } else {
         Require(result.succeeded, result.detail);
+        Require(!mode.empty() || usedFallback, "Real archive run did not exercise the directory fallback");
         Require(result.recoveryFolder.empty() && !fs::exists(f.root / kWorkFolder), "Real archive left workspace");
         Require(Get(f.root / L"enblocal.ini") == "packed settings", "Real archive did not replace root file");
         Require(Get(f.root / L"Stock Game\\Data\\patch.esp") == "packed plugin", "Real archive did not add plugin");
@@ -374,6 +484,10 @@ int wmain(int argc, wchar_t** argv) {
       {"new-layout root resolution", SelectTheModernRoot},
       {"delete first, then merge", DeleteBeforeExtractAndMerge},
       {"rollback after extraction failure", RestoreWhenExtractionFails},
+      {"backup a blocked directory file by file", [] { BackUpAnOpenDirectoryFileByFile(false); }},
+      {"rollback a file-by-file backup after extraction failure", [] { BackUpAnOpenDirectoryFileByFile(true); }},
+      {"locked child stops file-by-file backup with rollback", RollBackOnLockedChildDuringDirectoryFallback},
+      {"new child stops file-by-file backup with rollback", PreserveNewFilesDuringDirectoryFallback},
       {"rollback after locked replacement", RestoreWhenReplacementIsLocked},
       {"junctions cannot redirect a patch", LeaveRedirectedFilesAlone},
       {"pending workspace and cancellation", PreserveOldWorkspaceAndCancelSafely},

@@ -40,7 +40,8 @@ public:
   Result<PatchEntry> MakeDirectory(const std::filesystem::path& relative);
   Result<void*> CreateNewOutputFile(const std::filesystem::path& relative);
   Result<void> Rename(const std::filesystem::path& source, const PatchEntry& expected,
-                      const std::filesystem::path& destination);
+                      const std::filesystem::path& destination, unsigned long* renameError = nullptr,
+                      bool requireEmptyDirectory = false);
   Result<void> RemoveEmptyDirectory(const std::filesystem::path& relative, const PatchEntry& expected);
 
   Result<void> BeginWorkspace();

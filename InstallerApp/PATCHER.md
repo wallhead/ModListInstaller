@@ -39,6 +39,10 @@ with replacement. Unlisted files are not removed unless they are inside an
 explicitly listed directory. Leave enough space for the unpacked patch while
 the moved originals are retained.
 
+If Windows won't move a folder as one unit, the patcher can move its entries
+individually into the rollback folder. It still stops before extraction if an
+entry cannot be moved, reports its path, and restores originals already moved.
+
 The log pane shows the manifest, archive volumes, free-space check, deletion
 counts, and verification, extraction, replacement, and rollback stages.
 After the modlist is confirmed, the installer appends a timestamped run to

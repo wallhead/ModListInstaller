@@ -694,12 +694,15 @@ namespace {
 constexpr ULONG kSharePatchDirectory = FILE_SHARE_READ | FILE_SHARE_WRITE;
 constexpr ACCESS_MASK kReadPatchDirectory = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 
-std::string PatchNtError(const std::string& error, NTSTATUS status) {
+std::string PatchNtError(const std::string& error, NTSTATUS status, unsigned long* windowsError = nullptr) {
   if (status >= 0) return error;
   using Convert = ULONG(NTAPI*)(NTSTATUS);
   static const auto convert = reinterpret_cast<Convert>(
       GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
-  return convert ? error + " (Windows error " + std::to_string(convert(status)) + ")" : error;
+  if (!convert) return error;
+  const auto code = convert(status);
+  if (windowsError) *windowsError = code;
+  return error + " (Windows error " + std::to_string(code) + ")";
 }
 
 bool PatchEntryMissing(NTSTATUS status) {
@@ -935,16 +938,21 @@ Result<void*> PatchFolder::CreateNewOutputFile(const fs::path& relative) {
 }
 
 Result<void> PatchFolder::Rename(const fs::path& source, const PatchEntry& expected,
-    const fs::path& destination) {
+    const fs::path& destination, unsigned long* renameError, bool requireEmptyDirectory) {
+  if (renameError) *renameError = 0;
   if (!IsSafeArchiveOutputPath(source) || !IsSafeArchiveOutputPath(destination)) {
     return Result<void>::Error("Unsafe patch move path");
+  }
+  if (requireEmptyDirectory && !expected.directory) {
+    return Result<void>::Error("Expected a directory for the final file-by-file backup move");
   }
   auto from = PinPatchChildDirectories(impl_->root, source.parent_path(), false);
   if (!from.ok()) return Result<void>::Error(from.error());
   auto to = PinPatchChildDirectories(impl_->root, destination.parent_path(), false);
   if (!to.ok()) return Result<void>::Error(to.error());
   NTSTATUS status{};
-  auto file = OpenNativeChild(from.value().Last(), source.filename().native(), DELETE | FILE_READ_ATTRIBUTES,
+  const ACCESS_MASK access = DELETE | FILE_READ_ATTRIBUTES | (requireEmptyDirectory ? FILE_LIST_DIRECTORY : 0);
+  auto file = OpenNativeChild(from.value().Last(), source.filename().native(), access,
       expected.directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, FILE_OPEN, 0, FILE_SHARE_READ,
       RelativeOpenMode::Synchronous, &status);
   if (!file.ok()) return Result<void>::Error(PatchNtError(file.error(), status));
@@ -952,6 +960,11 @@ Result<void> PatchFolder::Rename(const fs::path& source, const PatchEntry& expec
   if (!id.ok() || id.value() != expected) return Result<void>::Error("Patch move source identity changed");
   if (auto checked = CheckPatchChain(from.value()); !checked.ok()) return checked;
   if (auto checked = CheckPatchChain(to.value()); !checked.ok()) return checked;
+  if (requireEmptyDirectory) {
+    const auto empty = DirectoryIsEmpty(file.value().value);
+    if (!empty.ok()) return Result<void>::Error(empty.error());
+    if (!empty.value()) return Result<void>::Error("Directory is not empty after file-by-file backup");
+  }
 
   // The native rename takes a pinned destination parent and a single child name.
   // ReplaceIfExists stays false, including during rollback.
@@ -969,7 +982,7 @@ Result<void> PatchFolder::Rename(const fs::path& source, const PatchEntry& expec
   IO_STATUS_BLOCK completed{};
   constexpr auto fileRenameInformation = static_cast<FILE_INFORMATION_CLASS>(10);
   status = rename(file.value().value, &completed, move, static_cast<ULONG>(size), fileRenameInformation);
-  return status < 0 ? Result<void>::Error(PatchNtError("Rename pinned patch entry", status))
+  return status < 0 ? Result<void>::Error(PatchNtError("Rename pinned patch entry", status, renameError))
                     : Result<void>::Ok();
 }
 

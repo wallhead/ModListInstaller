@@ -6,6 +6,7 @@
 #include "extractor/PipelinedSevenZipExtractor.h"
 #include "manifest/Manifest.h"
 #include "paths/PathValidator.h"
+#include "paths/WindowsFileMove.h"
 #include "verifier/Sha256.h"
 
 #include <algorithm>
@@ -259,6 +260,7 @@ struct Change {
   PatchEntry entry;
   bool directoryCreation = false;
   bool applied = false;
+  bool requireEmptyDirectory = false;
 };
 
 class Changes {
@@ -266,7 +268,7 @@ public:
   Changes(PatchFolder& folder, const PatchOptions& options) : folder_(folder), options_(options) {}
 
   void Backup(const fs::path& relative, const PatchEntry& entry) {
-    Move(relative, kOriginals / std::to_wstring(++backupIndex_), entry);
+    Move(relative, NextBackupSlot(), entry);
   }
   size_t BackupCount() const { return backupIndex_; }
   void Directory(const fs::path& path) { entries_.push_back({{}, path, {}, true, false}); }
@@ -275,29 +277,11 @@ public:
   }
 
   Result<void> Apply() {
-    std::string planned;
-    for (size_t i = next_; i < entries_.size(); ++i) {
-      const auto& change = entries_[i];
-      if (change.directoryCreation) {
-        planned += "MKDIR\t" + GenericPathToUtf8(change.to) + "\n";
-      } else {
-        planned += "MOVE\t" + GenericPathToUtf8(change.from) + "\t" +
-            GenericPathToUtf8(change.to) + "\t" + std::to_string(change.entry.volume) + ":" +
-            std::to_string(change.entry.id) + "\n";
-      }
-      if (planned.size() >= 64 * 1024) {
-        const auto saved = folder_.WriteRecovery(planned);
-        if (!saved.ok()) return saved;
-        planned.clear();
-      }
-    }
-    if (!planned.empty()) {
-      const auto saved = folder_.WriteRecovery(planned);
-      if (!saved.ok()) return saved;
-    }
     // Persist the batch before the first mutation. In-process rollback knows
     // exactly which moves completed; a crash leaves the plan and original data.
-    for (; next_ < entries_.size(); ++next_) {
+    const auto saved = WritePlan(std::span<const Change>(entries_).subspan(next_));
+    if (!saved.ok()) return saved;
+    while (next_ < entries_.size()) {
       if (Cancelled(options_)) return Result<void>::Error("Patch cancelled");
       auto& change = entries_[next_];
       if (change.directoryCreation) {
@@ -305,13 +289,35 @@ public:
         if (!made.ok()) return Result<void>::Error("Cannot create " + PathToUtf8(change.to) + ": " + made.error());
         change.entry = made.value();
       } else {
-        const auto moved = folder_.Rename(change.from, change.entry, change.to);
+        unsigned long renameError = 0;
+        const auto moved = folder_.Rename(change.from, change.entry, change.to, &renameError,
+                                          change.requireEmptyDirectory);
         if (!moved.ok()) {
-          return Result<void>::Error("Cannot move " + PathToUtf8(change.from) + " to " +
-                                    PathToUtf8(change.to) + ": " + moved.error());
+          const auto detail = "Cannot move " + PathToUtf8(change.from) + " to " +
+              PathToUtf8(change.to) + ": " + moved.error();
+          if (change.entry.directory && !change.requireEmptyDirectory && IsTransientMoveError(renameError)) {
+            auto fallback = PlanDirectoryBackup(change);
+            if (!fallback.ok()) return Result<void>::Error(detail + "\nFile-by-file backup: " + fallback.error());
+            auto& moves = fallback.value();
+            if (!moves.empty()) {
+              const auto recorded = WritePlan(moves);
+              if (!recorded.ok()) return recorded;
+              LogDetails(options_, [&] {
+                return "Folder move blocked (Windows error " + std::to_string(renameError) + "): " +
+                    PathToUtf8(change.from) + "; backing up " + std::to_string(moves.size()) +
+                    " entries individually";
+              });
+              change.requireEmptyDirectory = true;
+              entries_.insert(entries_.begin() + static_cast<std::vector<Change>::difference_type>(next_),
+                              std::make_move_iterator(moves.begin()), std::make_move_iterator(moves.end()));
+              continue;
+            }
+          }
+          return Result<void>::Error(detail);
         }
       }
       change.applied = true;
+      ++next_;
     }
     return Result<void>::Ok();
   }
@@ -332,6 +338,47 @@ public:
   }
 
 private:
+  fs::path NextBackupSlot() { return kOriginals / std::to_wstring(++backupIndex_); }
+
+  Result<void> WritePlan(std::span<const Change> changes) {
+    std::string planned;
+    for (const auto& change : changes) {
+      if (change.directoryCreation) {
+        planned += "MKDIR\t" + GenericPathToUtf8(change.to) + "\n";
+      } else {
+        planned += "MOVE\t" + GenericPathToUtf8(change.from) + "\t" +
+            GenericPathToUtf8(change.to) + "\t" + std::to_string(change.entry.volume) + ":" +
+            std::to_string(change.entry.id) + "\n";
+      }
+      if (planned.size() >= 64 * 1024) {
+        const auto saved = folder_.WriteRecovery(planned);
+        if (!saved.ok()) return saved;
+        planned.clear();
+      }
+    }
+    return planned.empty() ? Result<void>::Ok() : folder_.WriteRecovery(planned);
+  }
+
+  Result<std::vector<Change>> PlanDirectoryBackup(const Change& directory) {
+    using Outcome = Result<std::vector<Change>>;
+    const auto current = folder_.Inspect(directory.from);
+    if (!current.ok()) return Outcome::Error(current.error());
+    if (!current.value() || *current.value() != directory.entry) {
+      return Outcome::Error("Original directory identity changed");
+    }
+    std::vector<PatchChild> children;
+    const auto collected = CollectPatchEntries(folder_, directory.from, directory.from, children, options_);
+    if (!collected.ok()) return Outcome::Error(collected.error());
+
+    // Move descendants before their directories. Reversing the moves restores the parents first.
+    std::vector<Change> moves;
+    moves.reserve(children.size());
+    for (auto child = children.rbegin(); child != children.rend(); ++child) {
+      moves.push_back({std::move(child->name), NextBackupSlot(), child->entry, false, false, child->entry.directory});
+    }
+    return Outcome::Ok(std::move(moves));
+  }
+
   PatchFolder& folder_;
   const PatchOptions& options_;
   std::vector<Change> entries_;
@@ -411,6 +458,7 @@ PatchOutcome ApplyPatchTransaction(PatchFolder& folder, std::span<const fs::path
     const auto pending = folder.WriteRecovery(
         "Modlist patch recovery v1\nPENDING\nRoot: " + PathToUtf8(folder.Root()) +
         "\nMOVE rows describe planned operations, which may not all have run.\n"
+        "For file-by-file backups, restore original directories before their children.\n"
         "Original entries are in originals/. Do not restore if this record ends with COMMITTED.\n");
     if (!pending.ok()) return pending;
     for (const auto& directory : {kOriginals, kPayload}) {
