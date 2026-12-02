@@ -157,8 +157,48 @@ bool EndsWithInsensitive(std::string value, const std::string& suffix) {
   return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+bool IsArchiveBase(const std::filesystem::path& path) {
+  const auto name = PathToUtf8(path.filename());
+  return EndsWithInsensitive(name, ".7z") || EndsWithInsensitive(name, ".zip");
+}
+
+struct SplitArchiveVolume {
+  std::filesystem::path base;
+  std::string suffix;
+};
+
+std::optional<SplitArchiveVolume> SplitVolumePath(const std::filesystem::path& path) {
+  auto suffix = PathToUtf8(path.extension());
+  if (suffix.size() < 2) return std::nullopt;
+  suffix.erase(0, 1);
+  if (!std::all_of(suffix.begin(), suffix.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) {
+    return std::nullopt;
+  }
+  auto base = path;
+  base.replace_extension();
+  if (!IsArchiveBase(base)) return std::nullopt;
+  return SplitArchiveVolume{std::move(base), std::move(suffix)};
+}
+
+std::optional<size_t> VolumeNumber(std::string_view suffix) {
+  size_t number = 0;
+  const auto end = suffix.data() + suffix.size();
+  const auto parsed = std::from_chars(suffix.data(), end, number);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || number == 0) return std::nullopt;
+  return number;
+}
+
+bool SameArchiveBase(const std::filesystem::path& left, const std::filesystem::path& right) {
+#ifdef _WIN32
+  return PathTextEqual(left.generic_wstring(), right.generic_wstring());
+#else
+  return left == right;
+#endif
+}
+
 std::string InferArchiveName(const std::filesystem::path& firstArchivePart) {
-  std::string name = PathToUtf8(firstArchivePart.filename());
+  const auto split = SplitVolumePath(firstArchivePart);
+  std::string name = PathToUtf8((split ? split->base : firstArchivePart).filename());
   if (EndsWithInsensitive(name, ".001")) {
     name.resize(name.size() - 4);
   }
@@ -190,25 +230,19 @@ Result<std::string> ReadArchiveName(const JsonValue& root,
 }
 
 std::filesystem::path SelectFirstArchivePart(const std::vector<ManifestFile>& files) {
+  const ManifestFile* wholeArchive = nullptr;
+  const ManifestFile* splitArchive = nullptr;
   for (const auto& file : files) {
-    const auto path = GenericPathToUtf8(file.path);
-    if (EndsWithInsensitive(path, ".7z.001") || EndsWithInsensitive(path, ".zip.001")) {
-      return file.path;
+    if (const auto split = SplitVolumePath(file.path)) {
+      if (VolumeNumber(split->suffix) == 1) return file.path;
+      if (splitArchive == nullptr) splitArchive = &file;
+    } else if (wholeArchive == nullptr && IsArchiveBase(file.path)) {
+      wholeArchive = &file;
     }
   }
-  for (const auto& file : files) {
-    const auto path = GenericPathToUtf8(file.path);
-    if (EndsWithInsensitive(path, ".7z") || EndsWithInsensitive(path, ".zip")) {
-      return file.path;
-    }
-  }
+  if (wholeArchive != nullptr) return wholeArchive->path;
+  if (splitArchive != nullptr) return splitArchive->path;
   return files.empty() ? std::filesystem::path{} : files.front().path;
-}
-
-bool IsAsciiDecimal(std::string_view text) {
-  return !text.empty() && std::all_of(text.begin(), text.end(), [](char ch) {
-    return ch >= '0' && ch <= '9';
-  });
 }
 
 Result<Manifest> ParsePackerManifest(const JsonValue& root) {
@@ -280,13 +314,8 @@ Result<ManifestArchive> SelectManifestArchive(const Manifest& manifest) {
   using Selection = Result<ManifestArchive>;
   const auto& firstPart = manifest.extract.firstArchivePart;
   if (firstPart.empty()) return Selection::Error("Manifest does not select an archive");
-  const auto extension = GenericPathToUtf8(firstPart.extension());
-  auto basePath = firstPart;
-  const bool numericSuffix = extension.size() > 1 &&
-      IsAsciiDecimal(std::string_view(extension).substr(1));
-  if (numericSuffix) basePath.replace_extension();
-  const auto base = GenericPathToUtf8(basePath);
-  if (!numericSuffix || (!EndsWithInsensitive(base, ".7z") && !EndsWithInsensitive(base, ".zip"))) {
+  auto split = SplitVolumePath(firstPart);
+  if (!split) {
     const auto file = std::find_if(manifest.files.begin(), manifest.files.end(), [&](const auto& entry) {
       return entry.path == firstPart;
     });
@@ -294,38 +323,42 @@ Result<ManifestArchive> SelectManifestArchive(const Manifest& manifest) {
     return Selection::Ok({firstPart, {&*file}});
   }
 
-  const auto prefix = base + '.';
-  std::vector<std::pair<size_t, const ManifestFile*>> numbered;
+  struct NumberedVolume {
+    size_t number;
+    std::string suffix;
+    const ManifestFile* file;
+  };
+  std::vector<NumberedVolume> numbered;
   for (const auto& file : manifest.files) {
-    const auto path = GenericPathToUtf8(file.path);
-    if (!path.starts_with(prefix)) continue;
-    const auto suffix = std::string_view(path).substr(prefix.size());
-    if (!IsAsciiDecimal(suffix)) continue;  // Not an archive volume (e.g. a checksum sidecar).
-    size_t number = 0;
-    const auto end = suffix.data() + suffix.size();
-    const auto parsed = std::from_chars(suffix.data(), end, number);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || number == 0 ||
-        suffix.size() < 3 || (suffix.size() > 3 && suffix.front() == '0')) {
-      return Selection::Error("Invalid archive volume number: " + path);
+    auto volume = SplitVolumePath(file.path);
+    if (!volume || !SameArchiveBase(split->base, volume->base)) continue;
+    const auto number = VolumeNumber(volume->suffix);
+    if (!number) {
+      return Selection::Error("Invalid archive volume number: " + GenericPathToUtf8(file.path));
     }
-    numbered.emplace_back(number, &file);
+    numbered.push_back({*number, std::move(volume->suffix), &file});
   }
   if (numbered.empty()) return Selection::Error("Manifest does not list any archive volumes");
   std::sort(numbered.begin(), numbered.end(), [](const auto& left, const auto& right) {
-    return left.first < right.first;
+    return left.number < right.number;
   });
 
-  ManifestArchive selection{std::move(basePath), {}};
+  const auto width = numbered.front().number == 1 ? numbered.front().suffix.size() : split->suffix.size();
+  ManifestArchive selection{std::move(split->base), {}};
   selection.volumes.reserve(numbered.size());
   for (size_t i = 0; i < numbered.size(); ++i) {
-    const auto [number, file] = numbered[i];
-    if (i > 0 && number == numbered[i - 1].first) {
+    const auto& [number, suffix, file] = numbered[i];
+    if (i + 1 < numbered.size() && number == numbered[i + 1].number) {
       return Selection::Error("Duplicate archive volume number: " + GenericPathToUtf8(file->path));
     }
     if (number != i + 1) {
       auto missing = std::to_string(i + 1);
-      if (missing.size() < 3) missing.insert(0, 3 - missing.size(), '0');
-      return Selection::Error("Missing archive volume in manifest: " + prefix + missing);
+      if (missing.size() < width) missing.insert(0, width - missing.size(), '0');
+      return Selection::Error("Missing archive volume in manifest: " + GenericPathToUtf8(selection.archivePath) +
+                              '.' + missing);
+    }
+    if (suffix.size() < width || (suffix.size() > width && suffix.front() == '0')) {
+      return Selection::Error("Invalid archive volume number: " + GenericPathToUtf8(file->path));
     }
     selection.volumes.push_back(file);
   }

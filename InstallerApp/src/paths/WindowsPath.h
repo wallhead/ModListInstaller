@@ -11,11 +11,10 @@
 
 namespace modlist {
 
-// Use only at I/O boundaries; path comparisons and logs use the original names.
-inline std::filesystem::path WindowsIoPath(const std::filesystem::path& path) {
+// Use at I/O boundaries; recursive traversal needs a prefix even on short roots.
+inline std::filesystem::path WindowsExtendedIoPath(const std::filesystem::path& path) {
 #ifdef _WIN32
-  // Directory APIs can hit the legacy limit before the pathname reaches MAX_PATH.
-  if (path.native().size() < MAX_PATH - 12 || !path.is_absolute()) {
+  if (!path.is_absolute()) {
     return path;
   }
   auto normalized = path.lexically_normal();
@@ -31,6 +30,14 @@ inline std::filesystem::path WindowsIoPath(const std::filesystem::path& path) {
 #else
   return path;
 #endif
+}
+
+inline std::filesystem::path WindowsIoPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+  // Directory APIs can hit the legacy limit before the pathname reaches MAX_PATH.
+  if (path.native().size() >= MAX_PATH - 12) return WindowsExtendedIoPath(path);
+#endif
+  return path;
 }
 
 }  // namespace modlist

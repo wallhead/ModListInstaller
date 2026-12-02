@@ -211,6 +211,41 @@ void TestManifestVolumeSelection() {
          "A chunked manifest missing its first volume must fail before CLI fallback");
 }
 
+void TestTwoDigitVolumeGrowth() {
+  Manifest manifest;
+  manifest.extract.firstArchivePart = "Pack.zip.01";
+  for (size_t number = 1; number <= 101; ++number) {
+    const auto suffix = (number < 10 ? "0" : "") + std::to_string(number);
+    manifest.files.push_back({"Pack.zip." + suffix, 1, {}, {}});
+  }
+  std::reverse(manifest.files.begin(), manifest.files.end());
+  const auto selection = SelectManifestArchive(manifest);
+  Expect(selection.ok(), selection.error().c_str());
+  Expect(selection.value().volumes.size() == 101 &&
+             selection.value().volumes[98]->path == "Pack.zip.99" &&
+             selection.value().volumes[99]->path == "Pack.zip.100",
+         "Two-digit volumes must grow naturally past .99");
+  manifest.files.push_back({"Pack.zip.001", 1, {}, {}});
+  const auto alias = SelectManifestArchive(manifest);
+  Expect(!alias.ok() && alias.error().find("Duplicate archive volume number") != std::string::npos,
+         "A different padding width must not allow a duplicate volume number");
+}
+
+#ifdef _WIN32
+void TestMixedCaseVolumeNames() {
+  Manifest manifest;
+  const std::filesystem::path first = L"Parts/\u0421\u0411\u041e\u0420\u041a\u0410.Zip.001";
+  const std::filesystem::path second = L"pARTS\\\u0441\u0431\u043e\u0440\u043a\u0430.zip.002";
+  manifest.extract.firstArchivePart = first;
+  manifest.files = {{second, 7, {}, {}}, {first, 3, {}, {}}};
+  const auto selection = SelectManifestArchive(manifest);
+  Expect(selection.ok(), selection.error().c_str());
+  Expect(selection.value().volumes.size() == 2 && selection.value().volumes[0]->path == first &&
+             selection.value().volumes[1]->path.native() == second.native(),
+         "Windows archive matching must ignore case without changing the recorded paths");
+}
+#endif
+
 void TestUtf8ManifestArchivePaths() {
   std::string json = PackerManifestJson(Sha256::HexDigest("abc"));
   const std::string escapedName = R"(\u0421\u0431\u043e\u0440\u043a\u0430_\uD83D\uDE00)";
@@ -286,10 +321,15 @@ void TestPackerManifestInfersArchiveName() {
   std::string json = PackerManifestJson(Sha256::HexDigest("abc"));
   const auto field = json.find("    \"archive_name\": \"MyPack\",\n");
   json.erase(field, std::string("    \"archive_name\": \"MyPack\",\n").size());
-  auto manifest = loader.LoadFromString(json);
-  Expect(manifest.ok(), manifest.error().c_str());
-  Expect(manifest.value().archiveName == "MyPack",
-         "Older packer manifest archive name should be inferred");
+  const std::string originalPart = "MyPack.7z.001";
+  for (const auto* part : {"MyPack.7z.001", "MyPack.7z.01", "MyPack.7z.0001", "MyPack.001"}) {
+    auto partJson = json;
+    partJson.replace(partJson.find(originalPart), originalPart.size(), part);
+    auto manifest = loader.LoadFromString(partJson);
+    Expect(manifest.ok(), manifest.error().c_str());
+    Expect(manifest.value().archiveName == "MyPack",
+           "Archive name inference must remove the split volume suffix");
+  }
 }
 
 void TestArchiveInstallFolder() {
@@ -1447,6 +1487,10 @@ int main() {
     TestManifestLoader();
     TestPackerManifestLoader();
     TestManifestVolumeSelection();
+    TestTwoDigitVolumeGrowth();
+#ifdef _WIN32
+    TestMixedCaseVolumeNames();
+#endif
     TestUtf8ManifestArchivePaths();
     TestExecutableCacheRepairsSameSizeTampering();
     TestPackerManifestRejectsInvalidChunks();

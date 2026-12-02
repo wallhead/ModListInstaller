@@ -68,6 +68,36 @@ function Use-LegacyManifest($Fixture) {
     Write-LegacyManifest $Fixture $chunked.unpacked_size $chunked.files
 }
 
+function Build-ThreeVolumeZip($Fixture, [string[]]$PartNames) {
+    $payload = [byte[]]::new(200000)
+    [Random]::new(311).NextBytes($payload)
+    [IO.File]::WriteAllBytes((Join-Path $Fixture.Source 'payload.bin'), $payload)
+    $archive = Join-Path $Fixture.Package 'Fixture.zip'
+    Push-Location $Fixture.Source
+    try {
+        $lines = & $sevenZip a $archive '*' -tzip -mx=0 -y -bsp0 -bb0 -v80000b 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ($lines -join [Environment]::NewLine) }
+    } finally { Pop-Location }
+
+    if (@(Get-ChildItem -LiteralPath $Fixture.Package -File -Filter 'Fixture.zip.*').Count -ne 3) {
+        throw 'Expected a three-volume ZIP fixture.'
+    }
+    # List the last part first, so selection cannot depend on manifest order.
+    $files = foreach ($i in @(2,1,0)) {
+        $part = Join-Path $Fixture.Package $PartNames[$i]
+        [IO.File]::Move(('{0}.{1:D3}' -f $archive, ($i + 1)), $part)
+        $hash = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
+        @{path=$PartNames[$i]; size=(Get-Item -LiteralPath $part).Length; sha256=$hash; chunks=@($hash)}
+    }
+    $manifest = @{
+        schema='modlist-manifest-chunks-v1'; archive_name='Fixture'
+        unpacked_size=$payload.Length + (Get-Item -LiteralPath (Join-Path $Fixture.Source 'control.txt')).Length
+        hash=@{algorithm='sha256'; chunk_size=64MB}; files=@($files)
+    }
+    [IO.File]::WriteAllText($Fixture.Manifest, ($manifest | ConvertTo-Json -Depth 8))
+    [IO.File]::Copy($Runner,(Join-Path $Fixture.Package 'installer_workflow_tests.exe'))
+}
+
 function Add-ListedSidecar($Fixture) {
     $sidecar = Join-Path $Fixture.Package 'notes.txt'
     [IO.File]::WriteAllText($sidecar,'Listed in the manifest, not part of the archive.')
@@ -88,7 +118,8 @@ function Test-Install([string]$Name,$Fixture,[string]$Route,[string]$Option,[str
         $expectedSuccess = [int]($Expectation -eq 'success')
         if ($code -ne 0 -or $text -notmatch "worker_success=$expectedSuccess") { throw $text }
         if ($Option -and $text -notmatch 'staging_retained=1') { throw 'Expected retained staging outcome was not observed.' }
-        $archiveParts = @(Get-ChildItem -LiteralPath $Fixture.Package -File -Filter 'Fixture.7z*')
+        $archiveParts = @(Get-ChildItem -LiteralPath $Fixture.Package -File |
+            Where-Object Name -Match '\.(7z|zip)(\.[0-9]+)?$')
         $selectedBytes = ($archiveParts | Measure-Object -Property Length -Sum).Sum
         $sidecar = Join-Path $Fixture.Package 'notes.txt'
         $manifestBytes = $selectedBytes
@@ -116,7 +147,7 @@ function Test-Install([string]$Name,$Fixture,[string]$Route,[string]$Option,[str
     }
 }
 
-function Add-LongPathPayload($Fixture, [string]$Case, [string]$RelativeDirectory='') {
+function Add-LongPathPayload($Fixture, [string]$Case, [string]$RelativeDirectory='', [int]$StagedLength=258) {
     $staging = Join-Path $WorkRoot "$Case\Unpacking"
     $source = $Fixture.Source
     if ($RelativeDirectory) {
@@ -124,10 +155,27 @@ function Add-LongPathPayload($Fixture, [string]$Case, [string]$RelativeDirectory
         $source = Join-Path $source $RelativeDirectory
         [IO.Directory]::CreateDirectory($source) | Out-Null
     }
-    # The staged path is below MAX_PATH; the installed path is longer by 8 units.
-    $stemLength = 258 - $staging.Length - 1 - '.txt'.Length
+    # The installed path is longer than the staged path by 8 units.
+    $stemLength = $StagedLength - $staging.Length - 1 - '.txt'.Length
     if ($stemLength -lt 1 -or $stemLength -gt 251) { throw 'Use a shorter work root for the long-path fixture.' }
     [IO.File]::WriteAllText((Join-Path $source (('x' * $stemLength) + '.txt')), 'Known long-path payload')
+}
+
+function Test-CorruptVolume([string]$Name, $Fixture, [string]$Part) {
+    $volume = [IO.File]::Open((Join-Path $Fixture.Package $Part), 'Open', 'ReadWrite', 'None')
+    try {
+        $firstByte = $volume.ReadByte()
+        $volume.Position = 0
+        $volume.WriteByte($firstByte -bxor 1)
+    } finally { $volume.Dispose() }
+    $output = Join-Path $WorkRoot $Name
+    $log = & (Join-Path $Fixture.Package 'installer_workflow_tests.exe') $output direct failure 2>&1
+    if ($LASTEXITCODE -ne 0 -or ($log -join "`n") -cnotmatch ('SHA256 mismatch in ' + [regex]::Escape($Part))) {
+        $failures.Add($Name)
+        Write-Host "FAIL ${Name}: $($log -join "`n")"
+    } else {
+        Write-Host "PASS $Name"
+    }
 }
 
 try {
@@ -168,6 +216,24 @@ try {
     Build-Package $fallback
     Test-Install 'long-directory-fallback' $fallback 'staged' '--lock-staged-tree'
 
+    $longFile = New-Package 'long-file'
+    Add-LongPathPayload $longFile 'long-staged-file' '' 263
+    Build-Package $longFile
+    Test-Install 'long-staged-file' $longFile 'staged'
+
+    $deep = New-Package 'deep'
+    $parent = Join-Path 'mods' ('a' * 80)
+    $stagedParent = Join-Path $WorkRoot ('deep-staged-sdk\Unpacking\' + $parent)
+    $tailLength = 261 - $stagedParent.Length - 1
+    if ($tailLength -lt 1 -or $tailLength -gt 255) { throw 'Invalid work root length for the deep staging fixture.' }
+    $directory = Join-Path $deep.Source (Join-Path $parent ('b' * $tailLength))
+    [IO.Directory]::CreateDirectory($directory) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $directory 'x.txt'), 'Checks directory creation and recursive sizing past MAX_PATH')
+    Build-Package $deep
+    Test-Install 'deep-staged-sdk' $deep 'staged'
+    Use-LegacyManifest $deep
+    Test-Install 'deep-staged-cli' $deep 'staged'
+
     $cli = New-Package 'cli-2147483648%'
     # Keep the CLI running long enough for its banner to reach live progress parsing.
     for ($i = 0; $i -lt 6000; $i++) {
@@ -185,20 +251,20 @@ try {
         throw 'Expected a 1,001-volume archive fixture.'
     }
     Test-Install 'split-volumes-past-999' $split 'direct'
+    Test-CorruptVolume 'late-split-corruption' $split 'Fixture.7z.1000'
 
-    # Change only a byte of the generated volume, after manifest creation.
-    $latePart = [IO.File]::Open((Join-Path $split.Package 'Fixture.7z.1000'), 'Open', 'ReadWrite', 'None')
-    try {
-        $firstByte = $latePart.ReadByte()
-        $latePart.Position = 0
-        $latePart.WriteByte($firstByte -bxor 1)
-    } finally { $latePart.Dispose() }
-    $corruption = & (Join-Path $split.Package 'installer_workflow_tests.exe') (Join-Path $WorkRoot 'late-split-corruption') direct failure 2>&1
-    if ($LASTEXITCODE -ne 0 -or ($corruption -join "`n") -notmatch 'SHA256 mismatch in Fixture\.7z\.1000') {
-        $failures.Add('late-split-corruption')
-        Write-Host ('FAIL late-split-corruption: ' + ($corruption -join "`n"))
-    } else {
-        Write-Host 'PASS late-split-corruption'
+    foreach ($zipCase in @(
+        @{Name='split-case-middle'; Parts=@('Pack.zip.001','pack.ZIP.002','Pack.zip.003')},
+        @{Name='split-case-final'; Parts=@('Pack.zip.001','Pack.zip.002','pack.zip.003')},
+        @{Name='split-width-2'; Parts=@('Pack.zip.01','Pack.zip.02','Pack.zip.03')},
+        @{Name='split-width-4'; Parts=@('Pack.zip.0001','Pack.zip.0002','Pack.zip.0003')}
+    )) {
+        $zip = New-Package $zipCase.Name
+        Build-ThreeVolumeZip $zip $zipCase.Parts
+        Test-Install $zipCase.Name $zip 'direct'
+        if ($zipCase.Name -eq 'split-case-final') {
+            Test-CorruptVolume 'mixed-case-split-corruption' $zip 'pack.zip.003'
+        }
     }
 } finally {
     $env:LOCALAPPDATA = $previousCache
@@ -216,4 +282,4 @@ try {
     [IO.Directory]::Delete($WorkRoot)
 }
 if ($failures.Count) { throw "Finalization regressions failed: $($failures -join ', ')" }
-Write-Host 'All 23 unpacking and finalization cases passed; generated payloads removed.'
+Write-Host 'All 31 unpacking and finalization cases passed; generated payloads removed.'

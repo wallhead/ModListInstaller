@@ -1,4 +1,4 @@
-ModListInstaller v0.3.11
+ModListInstaller v0.3.12
 
 Extract the whole ZIP and keep all three EXEs together. Run modlist-packer.exe
 to create <selected release parent>\<archive name>.
@@ -16,6 +16,8 @@ tools are stored under %LOCALAPPDATA%\ModlistInstaller\<package key>.
 None of the executables requires a separate VC++ Redistributable, installed 7-Zip,
 WebView2, Edge, .NET, or internet access.
 Archive names and manifest file paths are UTF-8, including non-English names.
+Split volumes can differ in capitalization and use consistent numbering such
+as .01, .001, or .0001. All volumes remain subject to SHA-256 verification.
 Cached extraction tools are verified against their embedded originals before use.
 Successful installation shows 100% and a themed completion message. Popup text
 and backgrounds do not require a GPU render target.
@@ -38,6 +40,7 @@ the installer checks all archive entry paths. If every full destination path
 fits within 240 UTF-16 code units, it extracts directly into the final folder.
 Otherwise, or when archive metadata cannot be inspected, it uses the install
 drive's short Unpacking path and then moves the files into the final folder.
+Long paths are supported inside both folders.
 Staged installs remove the empty Unpacking folder when possible. If only locked
 empty directories remain, the installer logs a warning and keeps its ownership
 record for later cleanup. Direct installs leave the unused folder untouched.

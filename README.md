@@ -4,6 +4,9 @@ Native Windows tools for building and installing local Skyrim modlist release pa
 
 ## Ready Binaries
 
+The checked-in executables below are the `v0.3.12` build. The release ZIP
+linked below is the latest published release.
+
 ```text
 InstallerApp/dist/modlist-installer.exe
 InstallerApp/dist/modlist-patch-installer.exe
@@ -52,8 +55,9 @@ The installer reads `manifest.json` and archive parts beside its executable. UI 
 - Legacy manifests retain the separate full SHA256 pass and command-line 7-Zip extraction path.
 - Archive discovery beside the executable, using the archive filename from `manifest.json`.
 - UTF-8 manifest paths support non-English archive names across Windows display languages and code pages.
+- Split 7z and ZIP archives support mixed filename casing and consistently numbered volumes such as `.01`, `.001`, or `.0001`.
 - Before extraction, archive entry names are checked against the final install path. If every complete path fits within 240 UTF-16 code units, extraction goes directly into `<install root>\<archive_name>` and skips the final move.
-- Longer paths or unavailable archive metadata use the short `<drive>:\Unpacking` staging folder on the install volume.
+- Longer paths or unavailable archive metadata use the short `<drive>:\Unpacking` staging folder on the install volume. Extraction into staging and final placement both support extended Windows paths.
 - Unpacked payload size recorded in new manifests for accurate free-space checks.
 - Same-volume installs reserve extraction space once; cross-volume installs also check the destination for the full payload.
 - Cleanup of installer-owned staging leftovers or an existing final install requires confirmation. Unowned staging, redirected folders and changed folder identities are refused.

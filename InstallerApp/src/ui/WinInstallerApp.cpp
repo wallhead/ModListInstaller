@@ -55,7 +55,7 @@
 namespace {
 
 constexpr const wchar_t* kUnpackFolderName = L"Unpacking";
-constexpr std::wstring_view kInstallerBuildLabel = L"Modlist Installer v0.3.11 by WallHead";
+constexpr std::wstring_view kInstallerBuildLabel = L"Modlist Installer v0.3.12 by WallHead";
 constexpr auto kPipelineLogInterval = std::chrono::seconds(60);
 
 constexpr int kDownloadEdit = 1003;
@@ -2613,7 +2613,7 @@ bool ReadDirectoryEntries(const std::filesystem::path& folder,
 std::optional<uintmax_t> EstimateInstallBytes(const std::filesystem::path& path,
                                               std::wstring& error) {
   std::error_code ec;
-  const auto ioPath = modlist::WindowsIoPath(path);
+  const auto ioPath = modlist::WindowsExtendedIoPath(path);
   if (!std::filesystem::exists(ioPath, ec)) {
     error = ec ? L"Невозможно прочитать распакованный файл: " + Widen(ec.message())
                : L"Невозможно прочитать распакованный файл: " + PathToDisplay(path);

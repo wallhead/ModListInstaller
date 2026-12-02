@@ -200,9 +200,10 @@ directories outside the worker. It does not touch real Documents/game folders.
 For the installer unpacking and finalization regressions, run `pwsh -File .\tests\test_install_finalize.ps1`
 after building `installer_workflow_tests`. The suite generates and removes its
 own small packages. It covers legitimate `.install_temp` entries on both
-extraction routes, locked staging directories, final paths beyond `MAX_PATH`,
-CLI extraction from paths containing percent signs, and a 1,001-volume package
-with a late-volume corruption check.
+extraction routes, locked staging directories, paths beyond `MAX_PATH` in
+staging and at the destination, and CLI extraction from paths containing percent
+signs. It also covers mixed-case split volumes, `.01` and `.0001` numbering,
+and late-volume corruption in mixed-case and 1,001-volume packages.
 
 For an existing chunk-validated package, build `pipeline_smoke` and use
 `scripts\run-existing-smoke.ps1`. It resolves the first archive part through

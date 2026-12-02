@@ -6,6 +6,7 @@
 #include "app/RuntimePaths.h"
 #include "common/EmbeddedFile.h"
 #include "common/PathText.h"
+#include "paths/WindowsPath.h"
 #include "resource.h"
 
 #ifndef NOMINMAX
@@ -84,7 +85,7 @@ private:
 void CreateOutputDirectories(const std::filesystem::path& path, std::error_code& ec,
                              PipelineExtractionDiagnostics* diagnostics) {
   DiagnosticTimer timer(diagnostics != nullptr ? &diagnostics->outputDirectoryNanoseconds : nullptr);
-  std::filesystem::create_directories(path, ec);
+  std::filesystem::create_directories(WindowsIoPath(path), ec);
   if (diagnostics != nullptr) {
     diagnostics->outputDirectoriesChecked.fetch_add(1, std::memory_order_relaxed);
   }
@@ -1077,7 +1078,8 @@ public:
         error_ = e.what();
       }
     } else {
-      handle_ = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+      const auto ioPath = WindowsIoPath(path);
+      handle_ = CreateFileW(ioPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
       openError_ = handle_ == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     }
