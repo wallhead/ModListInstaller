@@ -1,1 +1,1 @@
-4a0ed9e5d6d9098a039ea6876c8e174c3aaf1c770ba2b078f512ce8e91c63123  ModlistInstaller-v0.3.12.zip
+1168a7993f8af15781d7bd551a56ea8c9fdac280b8678e8f2be442a5a8aef2bf  ModlistInstaller-v0.3.13.zip

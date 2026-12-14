@@ -4,7 +4,7 @@ Native Windows tools for building and installing local Skyrim modlist release pa
 
 ## Ready Binaries
 
-The checked-in executables below are the `v0.3.12` build.
+The checked-in executables below are the `v0.3.13` build.
 
 ```text
 InstallerApp/dist/modlist-installer.exe
@@ -18,17 +18,20 @@ PackerApp/dist/modlist-packer.exe
 
 The [patch installer](InstallerApp/PATCHER.md) is a separate executable for
 updating the newer modlist layout. In **Patch** mode, paste plain-text deletion
-paths into the packer; it stores them in the package manifest.
+paths into the packer; it stores them in the package manifest. The patcher
+defaults to automatic updates. If an automatic update fails, manual mode can
+permanently remove the listed items without extracting the archive or keeping
+a backup. Test the archive in 7-Zip before using manual mode.
 
 ## Release Package
 
 Ready-to-use versioned release archives are written to:
 
 ```text
-Release/ModlistInstaller-v0.3.12.zip
+Release/ModlistInstaller-v0.3.13.zip
 ```
 
-Download [v0.3.12](https://github.com/wallhead/ModListInstaller/releases/tag/v0.3.12), extract the ZIP, and run `modlist-packer.exe` inside its folder. The archive includes both the full installer and the patch installer, plus a README and the 7-Zip license. Keep all three EXEs together so the packer can select the installer for either package mode. No separate VC++ Redistributable, browser runtime, or external UI files are needed. Published older ZIPs retain their original layout; current releases use the flat layout below.
+Download [v0.3.13](https://github.com/wallhead/ModListInstaller/releases/tag/v0.3.13), extract the ZIP, and run `modlist-packer.exe` inside its folder. The archive includes both the full installer and the patch installer, plus a README and the 7-Zip license. Keep all three EXEs together so the packer can select the installer for either package mode. No separate VC++ Redistributable, browser runtime, or external UI files are needed. Published older ZIPs retain their original layout; current releases use the flat layout below.
 
 ## Installer Runtime Layout
 

@@ -1,4 +1,4 @@
-ModListInstaller v0.3.12
+ModListInstaller v0.3.13
 
 Extract the whole ZIP and keep all three EXEs together. Run modlist-packer.exe
 to create <selected release parent>\<archive name>.
@@ -32,8 +32,18 @@ parts. In the packer, select Patch mode and use modlist-relative paths for both
 replacement files and the deletion list. Use the patch installer only on the
 newer layout where Stock Game, mods, and ModOrganizer.exe share the same root.
 Keep the patch package outside that root. Confirm the detected modlist or select
-it manually. Patch runs write modlist-patch-installer.log in the logs folder
-or in the installer cache if the package folder is not writable.
+it manually. Confirming the folder does not start the patch. Leave automatic
+mode selected and click Update to verify, unpack and apply the patch.
+Patch runs write modlist-patch-installer.log in the logs folder or in the
+installer cache if the package folder is not writable.
+
+Use manual mode only if automatic installation fails. Resolve any pending
+recovery and test the complete archive with 7-Zip first. The manual delete
+button permanently removes the listed paths and their contents. There is no
+backup or rollback. The patcher does not verify or extract the archive in
+this mode. After successful cleanup, extract the archive with 7-Zip (open
+the first volume for a split archive). Copy its contents into the folder
+containing ModOrganizer.exe, replacing matching files.
 
 The final folder is <selected install root>\<archive_name>. Before extraction,
 the installer checks all archive entry paths. If every full destination path
