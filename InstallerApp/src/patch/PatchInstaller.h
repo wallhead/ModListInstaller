@@ -10,6 +10,8 @@
 
 namespace modlist::patch {
 
+enum class PatchMode { Automatic, Manual };
+
 struct PatchOptions {
   const std::atomic_bool* cancelRequested = nullptr;
   std::function<void(int percent, const std::string& status)> progress;
@@ -17,6 +19,7 @@ struct PatchOptions {
   std::function<void(std::string_view line)> log;
   // Detailed timings and identifiers intended for the saved log.
   std::function<void(std::string_view line)> diagnostics;
+  PatchMode mode = PatchMode::Automatic;
 };
 
 struct PatchOutcome {

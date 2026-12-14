@@ -376,6 +376,9 @@ NativeInstallerLayout NativeInstallerView::CalculateLayout(HWND hwnd) const {
 
   NativeInstallerLayout layout;
   layout.driveCombo = {};
+  layout.automaticMode = D2D1::RectF(left, noteTop, left + 140.0f, noteTop + theme_.controlHeight);
+  layout.manualMode = D2D1::RectF(layout.automaticMode.right + 4.0f, noteTop,
+                                  left + 240.0f, layout.automaticMode.bottom);
   layout.installFrame = D2D1::RectF(fieldLeft, installTop, right - 100.0f,
                                     installTop + theme_.controlHeight);
   layout.installEdit = Inset(layout.installFrame, 1.0f);
@@ -468,9 +471,15 @@ HRESULT NativeInstallerView::PaintFrame(HWND hwnd, const NativeInstallerViewStat
   DrawText(target_.Get(), state.version,
            D2D1::RectF(left, 45.0f, right, theme_.headerHeight - 8.0f),
            versionFormat_.Get(), muted.Get());
-  DrawText(target_.Get(), state.unpackNote,
-           D2D1::RectF(left, noteTop, right, noteTop + 38.0f), bodyFormat_.Get(),
-           muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+  if (!state.patchWarning.empty()) {
+    DrawText(target_.Get(), state.patchWarning,
+             D2D1::RectF(layout.manualMode.right + 14.0f, noteTop - 5.0f, right, layout.manualMode.bottom + 5.0f),
+             bodyFormat_.Get(), muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+  } else {
+    DrawText(target_.Get(), state.unpackNote,
+             D2D1::RectF(left, noteTop, right, noteTop + 38.0f), bodyFormat_.Get(),
+             muted.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+  }
 
   DrawText(target_.Get(), state.installFolderLabel,
            D2D1::RectF(left, layout.installFrame.top, fieldLeft - 12.0f,
@@ -643,7 +652,11 @@ bool NativeInstallerView::DrawButton(const DRAWITEMSTRUCT& item,
   uint32_t fill = inputStyle ? theme_.input : theme_.panelAlt;
   uint32_t border = theme_.lineStrong;
   uint32_t textColor = theme_.muted;
-  if (disabled) {
+  if (style == NativeButtonStyle::Selected) {
+    fill = disabled ? theme_.dim : hot && !pressed ? theme_.accentStrong : theme_.accent;
+    border = fill;
+    textColor = theme_.background;
+  } else if (disabled) {
     fill = Mix(theme_.panel, theme_.background, 0.45f);
     border = theme_.line;
     textColor = theme_.dim;
@@ -702,7 +715,7 @@ bool NativeInstallerView::DrawButton(const DRAWITEMSTRUCT& item,
   if (focused && !disabled) {
     const D2D1_RECT_F focus = Inset(rect, 4.0f);
     dcTarget_->DrawRoundedRectangle(D2D1::RoundedRect(focus, 1.0f, 1.0f),
-                                    borderBrush.Get(), 1.0f);
+        style == NativeButtonStyle::Selected ? textBrush.Get() : borderBrush.Get(), 1.0f);
   }
   return SUCCEEDED(dcTarget_->EndDraw());
 }

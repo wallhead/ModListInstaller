@@ -55,7 +55,7 @@
 namespace {
 
 constexpr const wchar_t* kUnpackFolderName = L"Unpacking";
-constexpr std::wstring_view kInstallerBuildLabel = L"Modlist Installer v0.3.12 by WallHead";
+constexpr std::wstring_view kInstallerBuildLabel = L"Modlist Installer v0.3.13 by WallHead";
 constexpr auto kPipelineLogInterval = std::chrono::seconds(60);
 
 constexpr int kDownloadEdit = 1003;
@@ -86,8 +86,14 @@ constexpr UINT kInstallFilesFailedMessage = WM_APP + 6;
 constexpr UINT kExtractionPlanMessage = WM_APP + 7;
 
 #ifdef MODLIST_PATCH_INSTALLER
+constexpr int kAutomaticMode = 1021;
+constexpr int kManualMode = 1022;
 constexpr wchar_t kPatchTitle[] = L"Modlist Patch Installer";
 constexpr wchar_t kPatchIdle[] = L"Выберите папку сборки";
+constexpr wchar_t kManualWarning[] = L"Использовать, только если у вас ошибки при автоматической установке!!!";
+constexpr wchar_t kManualInstructions[] =
+    L"Патчер удалил файлы и папки теперь просто распакуйте архив с помощью 7zip и содержимое "
+    L"положите в корень сборки, где лежит Modorganizer.exe";
 constexpr UINT_PTR kPatchPollTimer = 1;
 constexpr DWORD kPatchPathCapacity = 32768;
 #endif
@@ -157,6 +163,8 @@ modlist::NativeStrings g_strings;
 std::wstring g_archiveFolderName;
 std::mutex g_appLogMutex;
 #ifdef MODLIST_PATCH_INSTALLER
+using modlist::patch::PatchMode;
+PatchMode g_patchMode = PatchMode::Automatic;
 std::unique_ptr<modlist::patch::PatchLogFile> g_patchLogFile;
 std::filesystem::path g_patchLogPath;
 std::atomic_bool g_patchLogWriteFailed{false};
@@ -1009,6 +1017,12 @@ void DrawNsisButton(const DRAWITEMSTRUCT& item) {
   } else if (controlId == kStopButton) {
     style = modlist::NativeButtonStyle::Danger;
   }
+#ifdef MODLIST_PATCH_INSTALLER
+  if ((controlId == kAutomaticMode && g_patchMode == PatchMode::Automatic) ||
+      (controlId == kManualMode && g_patchMode == PatchMode::Manual)) {
+    style = modlist::NativeButtonStyle::Selected;
+  }
+#endif
   g_nativeView.DrawButton(item, style, item.hwndItem == g_hotButton);
 }
 
@@ -1043,6 +1057,10 @@ void RecreateUiFonts(HWND hwnd) {
   SetControlFont(GetDlgItem(hwnd, kPauseButton), bodyFont);
   SetControlFont(GetDlgItem(hwnd, kStopButton), bodyFont);
   SetControlFont(GetDlgItem(hwnd, kOpenLogButton), bodyFont);
+#ifdef MODLIST_PATCH_INSTALLER
+  SetControlFont(GetDlgItem(hwnd, kAutomaticMode), bodyFont);
+  SetControlFont(GetDlgItem(hwnd, kManualMode), bodyFont);
+#endif
   SetControlFont(g_previousButton, bodyFont);
   SetControlFont(g_nextButton, bodyFont);
 
@@ -1581,7 +1599,7 @@ void SendUiState() {
 }
 
 void Layout(HWND hwnd) {
-  const auto layout = g_nativeView.CalculateLayout(hwnd);
+  auto layout = g_nativeView.CalculateLayout(hwnd);
   const auto move = [hwnd](HWND control, const D2D1_RECT_F& dipRect) {
     if (control == nullptr) {
       return;
@@ -1590,6 +1608,11 @@ void Layout(HWND hwnd) {
     MoveWindow(control, rect.left, rect.top, rect.right - rect.left,
                rect.bottom - rect.top, TRUE);
   };
+#ifdef MODLIST_PATCH_INSTALLER
+  move(GetDlgItem(hwnd, kAutomaticMode), layout.automaticMode);
+  move(GetDlgItem(hwnd, kManualMode), layout.manualMode);
+  layout.startButton.left -= 56.0f;
+#endif
   move(g_installEdit, layout.installEdit);
   move(GetDlgItem(hwnd, kInstallBrowse), layout.browseButton);
   move(g_logEdit, layout.logEdit);
@@ -3767,7 +3790,7 @@ void OpenLogFile() {
 using PatchTicket = std::unique_ptr<modlist::patch::PatchFolder>;
 
 bool g_patchSelecting = false;
-std::filesystem::path g_patchRoot;
+PatchTicket g_patchFolder;
 std::thread g_patchWorker;
 std::mutex g_patchUpdateMutex;
 int g_patchPercent = 0;
@@ -3836,10 +3859,25 @@ PatchTicket ChoosePatchFolder(HWND hwnd, bool tryRegistry) {
 
 void UpdatePatchControls(HWND hwnd) {
   const bool running = g_workerRunning.load();
-  EnableWindow(GetDlgItem(hwnd, kInstallBrowse), !running && !g_installCompleted);
-  EnableWindow(GetDlgItem(hwnd, kStartButton), !running);
+  const bool editable = !running && !g_installCompleted;
+  for (const int id : {kAutomaticMode, kManualMode, kInstallBrowse}) {
+    EnableWindow(GetDlgItem(hwnd, id), editable);
+    InvalidateRect(GetDlgItem(hwnd, id), nullptr, FALSE);
+  }
+  const auto start = GetDlgItem(hwnd, kStartButton);
+  SetWindowTextW(start, g_installCompleted ? UiText("button_close", L"Закрыть").c_str()
+      : g_patchMode == PatchMode::Manual ? L"Удалить по списку" : L"Обновить");
+  EnableWindow(start, !running && (g_installCompleted || g_patchFolder != nullptr));
+  InvalidateRect(start, nullptr, FALSE);
   EnableWindow(GetDlgItem(hwnd, kStopButton), running && !g_stopRequested);
   EnableWindow(GetDlgItem(hwnd, kOpenLogButton), !g_patchLogPath.empty());
+}
+
+void ShowPatchReady(HWND hwnd) {
+  UpdatePatchControls(hwnd);
+  SendUiProgress(0, !g_patchFolder ? kPatchIdle : g_patchMode == PatchMode::Manual
+      ? L"Удаление по списку без резервной копии. Архив не проверяется и не распаковывается."
+      : L"Готово к автоматическому обновлению");
 }
 
 void StartPatchLog(const modlist::patch::PatchFolder& folder) {
@@ -3861,30 +3899,40 @@ void StartPatchLog(const modlist::patch::PatchFolder& folder) {
   }
 }
 
-void SelectAndStartPatch(HWND hwnd, bool tryRegistry) {
+void SelectPatchFolder(HWND hwnd, bool tryRegistry) {
   if (g_workerRunning || g_patchSelecting || g_installCompleted) return;
   g_patchSelecting = true;
   auto ticket = ChoosePatchFolder(hwnd, tryRegistry);
   g_patchSelecting = false;
   if (!ticket || !IsWindow(hwnd)) return;
 
-  StartPatchLog(*ticket);
-  g_patchRoot = ticket->Root();
-  SetText(g_installEdit, PathToDisplay(g_patchRoot));
-  SendUiPath(L"installFolder", PathToDisplay(g_patchRoot));
-  AppendLog(L"Папка сборки: «" + PathToDisplay(g_patchRoot) + L"»");
+  g_patchFolder = std::move(ticket);
+  const auto path = PathToDisplay(g_patchFolder->Root());
+  SetText(g_installEdit, path);
+  SendUiPath(L"installFolder", path);
+  ShowPatchReady(hwnd);
+}
+
+void StartPatch(HWND hwnd) {
+  if (!g_patchFolder || g_workerRunning || g_patchSelecting || g_installCompleted) return;
+  StartPatchLog(*g_patchFolder);
+  AppendLog(L"Папка сборки: «" + PathToDisplay(g_patchFolder->Root()) + L"»");
+  AppendLog(g_patchMode == PatchMode::Manual ? L"Ручной режим: только удаление по списку."
+                                            : L"Автоматическое обновление.");
   g_stopRequested = false;
   g_patchPercent = 0;
-  g_patchStatus = L"Подготовка обновления…";
+  g_patchStatus = g_patchMode == PatchMode::Manual ? L"Проверка списка удаления…" : L"Подготовка обновления…";
   g_patchLogLines.clear();
   SendUiProgress(0, g_patchStatus);
 
   if (SetTimer(hwnd, kPatchPollTimer, 100, nullptr) != 0) {
     try {
-      g_patchWorker = std::thread([folder = std::move(ticket)]() mutable {
+      // The confirmed folder remains pinned across retries; selection is locked until join.
+      g_patchWorker = std::thread([folder = g_patchFolder.get(), mode = g_patchMode]() {
         modlist::patch::PatchOutcome outcome;
         try {
           modlist::patch::PatchOptions options;
+          options.mode = mode;
           options.cancelRequested = &g_stopRequested;
           options.progress = [](int percent, const std::string& status) {
             auto text = Widen(status);
@@ -3905,7 +3953,6 @@ void SelectAndStartPatch(HWND hwnd, bool tryRegistry) {
         } catch (...) {
           outcome.detail = "Unexpected patch worker error.";
         }
-        folder.reset();
         std::lock_guard lock(g_patchUpdateMutex);
         g_patchOutcome.emplace(std::move(outcome));
       });
@@ -3955,12 +4002,22 @@ void PollPatchWorker(HWND hwnd) {
   UpdatePatchControls(hwnd);
 
   const bool recovery = !outcome->recoveryFolder.empty();
-  const std::wstring summary = outcome->succeeded
-      ? (recovery ? L"Обновление применено, но остались рабочие данные." : L"Обновление завершено!")
-      : (outcome->cancelled ? L"Обновление остановлено." : L"Не удалось применить обновление.");
+  const bool manual = g_patchMode == PatchMode::Manual;
+  std::wstring summary;
+  if (manual) {
+    summary = outcome->succeeded ? L"Удаление завершено. Распакуйте архив вручную."
+        : outcome->cancelled ? L"Удаление остановлено." : L"Не удалось завершить удаление.";
+  } else {
+    summary = outcome->succeeded
+        ? (recovery ? L"Обновление применено, но остались рабочие данные." : L"Обновление завершено!")
+        : (outcome->cancelled ? L"Обновление остановлено." : L"Не удалось применить обновление.");
+  }
   SendUiProgress(outcome->succeeded ? 100 : percent, summary);
-  std::wstring detail = summary;
+  std::wstring detail = manual && outcome->succeeded ? kManualInstructions : summary;
   if (!outcome->detail.empty()) detail += L"\n\n" + Widen(outcome->detail);
+  if (manual && !outcome->succeeded && !recovery) {
+    detail += L"\n\nУже удалённые файлы не восстанавливаются.";
+  }
   if (recovery) {
     detail += L"\n\nРабочие данные сохранены в папке:\n«" +
         PathToDisplay(outcome->recoveryFolder) + L"»";
@@ -3968,7 +4025,7 @@ void PollPatchWorker(HWND hwnd) {
   AppendLog(detail);
   if (g_patchLogWriteFailed) AppendLogToView(L"Часть журнала не удалось сохранить на диск.");
   g_patchLogFile.reset();
-  if (!g_closeAfterWorker || recovery || (!outcome->succeeded && !outcome->cancelled)) {
+  if (!g_closeAfterWorker || manual || recovery || (!outcome->succeeded && !outcome->cancelled)) {
     ShowThemedMessage(hwnd, kPatchTitle, detail);
   }
   if (g_closeAfterWorker && IsWindow(hwnd)) DestroyWindow(hwnd);
@@ -4005,9 +4062,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       g_footerBrush = CreateSolidBrush(kFooterColor);
       g_editBrush = CreateSolidBrush(g_nativeView.InputColor());
 #ifdef MODLIST_PATCH_INSTALLER
+      const HWND automatic = CreateButton(hwnd, kAutomaticMode, L"Автоматически", 0, 0, 1, 1);
+      const HWND manual = CreateButton(hwnd, kManualMode, L"Вручную", 0, 0, 1, 1);
       g_installEdit = CreateEdit(hwnd, kInstallEdit, 0, 0, 1, 1);
       const HWND browse = CreateButton(hwnd, kInstallBrowse, UiText("button_browse", L"Обзор").c_str(), 0, 0, 1, 1);
-      const HWND close = CreateButton(hwnd, kStartButton, UiText("button_close", L"Закрыть").c_str(), 0, 0, 1, 1);
+      const HWND start = CreateButton(hwnd, kStartButton, L"Обновить", 0, 0, 1, 1);
       const HWND stop = CreateButton(hwnd, kStopButton, UiText("button_stop", L"Остановить").c_str(), 0, 0, 1, 1);
       const HWND openLog = CreateButton(hwnd, kOpenLogButton, UiText("button_open_log", L"Открыть лог").c_str(), 0, 0, 1, 1);
 #else
@@ -4045,7 +4104,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                                   16, 177, 622, 258, hwnd,
                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(kLogEdit)), g_instance, nullptr);
 #ifdef MODLIST_PATCH_INSTALLER
-      if (!g_installEdit || !g_logEdit || !browse || !close || !stop || !openLog) return -1;
+      if (!automatic || !manual || !g_installEdit || !g_logEdit || !browse || !start || !stop || !openLog) return -1;
       SendMessageW(g_installEdit, EM_SETREADONLY, TRUE, 0);
 #endif
       RecreateUiFonts(hwnd);
@@ -4116,9 +4175,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 #ifdef MODLIST_PATCH_INSTALLER
       state.title = kPatchTitle;
       state.version = kInstallerBuildLabel;
+      state.patchWarning = kManualWarning;
       state.installFolderLabel = L"Папка сборки";
       state.finalPathLabel = L"Подтверждённый путь";
-      state.finalInstallFolder = g_patchRoot.empty() ? kPatchIdle : PathToDisplay(g_patchRoot);
+      state.finalInstallFolder = g_patchFolder ? PathToDisplay(g_patchFolder->Root()) : kPatchIdle;
 #else
       state.title = UiText("app_title", L"Modlist Installer Beta");
       state.version = UiText("app_version", kInstallerBuildLabel);
@@ -4237,10 +4297,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_COMMAND: {
       const int id = LOWORD(wParam);
 #ifdef MODLIST_PATCH_INSTALLER
-      if (id == kInstallBrowse) {
-        SelectAndStartPatch(hwnd, false);
+      if (HIWORD(wParam) != BN_CLICKED) return 0;
+      if ((id == kAutomaticMode || id == kManualMode) && !g_workerRunning && !g_patchSelecting && !g_installCompleted) {
+        g_patchMode = id == kManualMode ? PatchMode::Manual : PatchMode::Automatic;
+        ShowPatchReady(hwnd);
+      } else if (id == kInstallBrowse) {
+        SelectPatchFolder(hwnd, false);
       } else if (id == kStartButton && !g_workerRunning && !g_patchSelecting) {
-        SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        if (g_installCompleted) SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        else StartPatch(hwnd);
       } else if (id == kStopButton) {
         RequestPatchStop(hwnd);
       } else if (id == kOpenLogButton && !g_patchSelecting) {
@@ -4484,7 +4549,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
   ShowWindow(hwnd, showCommand);
   UpdateWindow(hwnd);
 #ifdef MODLIST_PATCH_INSTALLER
-  SelectAndStartPatch(hwnd, true);
+  SelectPatchFolder(hwnd, true);
 #endif
 
   MSG message{};
@@ -4498,6 +4563,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_stopRequested = true;
     g_patchWorker.join();
   }
+  g_patchFolder.reset();
 #endif
   OleUninitialize();
   return static_cast<int>(message.wParam);

@@ -1,5 +1,5 @@
 set_project("ModlistPacker")
-set_version("0.3.12")
+set_version("0.3.13")
 
 add_rules("mode.debug", "mode.release")
 set_languages("c++20")

@@ -405,9 +405,10 @@ enum class TreeInspection { ForDeletion, EmptyDirectoriesOnly };
 
 Result<void> CollectTree(HANDLE folder, std::vector<Handle>& entries,
     const FolderCleanupLimits& limits, TreeInspection inspection, size_t depth = 0,
-    const wchar_t* keepAtRoot = nullptr) {
+    const wchar_t* keepAtRoot = nullptr, const std::atomic_bool* cancel = nullptr) {
   if (depth > limits.maxDepth) return Result<void>::Error("Cleanup tree exceeds safe depth limit");
   return VisitDirectory(folder, [&](const DirectoryEntry& entry) {
+    if (cancel && cancel->load()) return Result<bool>::Error("Cleanup cancelled");
     if (depth == 0 && keepAtRoot && PathTextEqual(entry.name, keepAtRoot)) return Result<bool>::Ok(true);
     if (entries.size() >= limits.maxEntries) return Result<bool>::Error("Cleanup tree exceeds safe entry limit");
     if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) return Result<bool>::Error("Nested reparse point/junction found; cleanup refused");
@@ -418,7 +419,7 @@ Result<void> CollectTree(HANDLE folder, std::vector<Handle>& entries,
     const auto access = FILE_READ_ATTRIBUTES | (directory ? FILE_LIST_DIRECTORY : 0) |
         (inspection == TreeInspection::ForDeletion ? DELETE : 0);
     auto opened = OpenRelative(folder, entry.name, access, directory);
-    if (!opened.ok()) return Result<bool>::Error(opened.error());
+    if (!opened.ok()) return Result<bool>::Error(PathToUtf8(entry.name) + ": " + opened.error());
     auto handle = std::move(opened.value());
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(handle.value, &info)) return Result<bool>::Error(WinError("Inspect cleanup entry"));
@@ -432,8 +433,8 @@ Result<void> CollectTree(HANDLE folder, std::vector<Handle>& entries,
     const HANDLE child = handle.value;
     entries.push_back(std::move(handle));
     if (directory) {
-      const auto collected = CollectTree(child, entries, limits, inspection, depth + 1);
-      if (!collected.ok()) return Result<bool>::Error(collected.error());
+      const auto collected = CollectTree(child, entries, limits, inspection, depth + 1, nullptr, cancel);
+      if (!collected.ok()) return Result<bool>::Error(PathToUtf8(entry.name) + "\\" + collected.error());
     }
     return Result<bool>::Ok(true);
   });
@@ -890,6 +891,18 @@ Result<std::optional<PatchEntry>> PatchFolder::Inspect(const fs::path& relative)
   return id.ok() ? Outcome::Ok(id.value()) : Outcome::Error(id.error());
 }
 
+Result<void> PatchFolder::CheckLayout() const {
+  for (const auto& [name, directory] : {std::pair{L"Stock Game", true},
+      std::pair{L"mods", true}, std::pair{L"ModOrganizer.exe", false}}) {
+    const auto marker = Inspect(name);
+    if (!marker.ok()) return Result<void>::Error(marker.error());
+    if (!marker.value() || marker.value()->directory != directory) {
+      return Result<void>::Error("Choose the modlist root containing Stock Game, mods and ModOrganizer.exe");
+    }
+  }
+  return Result<void>::Ok();
+}
+
 Result<std::vector<PatchChild>> PatchFolder::List(const fs::path& relative) const {
   using Outcome = Result<std::vector<PatchChild>>;
   auto directory = PinPatchChildDirectories(impl_->root, relative, false);
@@ -1000,6 +1013,86 @@ Result<void> PatchFolder::RemoveEmptyDirectory(const fs::path& relative, const P
   return DeleteOpened(child.value());
 }
 
+Result<size_t> PatchFolder::DeleteListed(std::span<const fs::path> paths,
+    const std::atomic_bool* cancel, const std::function<void(size_t, size_t)>& progress) {
+  using Outcome = Result<size_t>;
+  if (RecoveryOnly() || impl_->workspace) return Outcome::Error("Patch workspace is in use");
+  if (cancel && cancel->load()) return Outcome::Error("Cleanup cancelled");
+  if (auto checked = CheckChain(impl_->root); !checked.ok()) return Outcome::Error(checked.error());
+  if (paths.empty()) return Outcome::Ok(0);
+
+  // Reserve the same name as automatic updates, but never stage, move or adopt any files.
+  NTSTATUS status{};
+  auto lock = OpenNativeChild(impl_->root.chain.back().value, kWorkFolder, DELETE | FILE_READ_ATTRIBUTES,
+      FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE, FILE_CREATE, FILE_ATTRIBUTE_HIDDEN, 0,
+      RelativeOpenMode::Synchronous, &status);
+  if (!lock.ok()) return Outcome::Error(PatchNtError("Cannot reserve the patch workspace", status));
+
+  struct Target {
+    fs::path path;
+    PatchChain parents;
+    size_t first;
+  };
+  std::vector<Target> targets;
+  std::vector<Handle> entries;
+  const FolderCleanupLimits limits;
+  // Acquire delete access to the entire list before the first irreversible change.
+  for (const auto& path : paths) {
+    if (cancel && cancel->load()) return Outcome::Error("Cleanup cancelled");
+    if (!IsPatchPathAllowed(path)) return Outcome::Error("Unsafe delete-list path: " + PathToUtf8(path));
+    const auto fail = [&](const std::string& reason) { return Outcome::Error(PathToUtf8(path) + ": " + reason); };
+    const auto entry = Inspect(path);
+    if (!entry.ok()) return fail(entry.error());
+    if (!entry.value()) continue;
+    if (entries.size() >= limits.maxEntries) return fail("Cleanup tree exceeds safe entry limit");
+    auto parent = PinPatchChildDirectories(impl_->root, path.parent_path(), false);
+    if (!parent.ok()) return fail(parent.error());
+    const bool directory = entry.value()->directory;
+    auto child = OpenNativeChild(parent.value().Last(), path.filename().native(),
+        DELETE | (directory ? kReadPatchDirectory : FILE_READ_ATTRIBUTES),
+        directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE, FILE_OPEN, 0, FILE_SHARE_READ,
+        RelativeOpenMode::Synchronous, &status);
+    if (!child.ok()) return fail(PatchNtError(child.error(), status));
+    const auto id = ReadPatchEntry(child.value().value, path.filename());
+    if (!id.ok() || id.value() != *entry.value()) return fail("Delete target identity changed");
+    targets.push_back({path, std::move(parent.value()), entries.size()});
+    entries.push_back(std::move(child.value()));
+    if (directory) {
+      const auto scanned = CollectTree(entries.back().value, entries, limits, TreeInspection::ForDeletion,
+                                       0, nullptr, cancel);
+      if (!scanned.ok()) return fail(scanned.error());
+    }
+  }
+  for (const auto& entry : entries) {
+    if (cancel && cancel->load()) return Outcome::Error("Cleanup cancelled");
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(entry.value, &info)) return Outcome::Error(WinError("Check manual deletion"));
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)) {
+      const auto identity = Identify(entry.value);
+      return Outcome::Error("Cannot remove redirected or read-only item: " +
+          (identity.ok() ? PathToUtf8(identity.value().resolved) : identity.error()));
+    }
+  }
+  const size_t total = entries.size();
+  for (auto target = targets.rbegin(); target != targets.rend(); ++target) {
+    if (auto checked = CheckChain(impl_->root); !checked.ok()) return Outcome::Error(checked.error());
+    if (auto checked = CheckPatchChain(target->parents); !checked.ok()) return Outcome::Error(checked.error());
+    while (entries.size() > target->first) {
+      if (cancel && cancel->load()) return Outcome::Error("Cleanup cancelled");
+      const auto removed = DeleteOpened(entries.back());
+      if (!removed.ok()) return Outcome::Error(PathToUtf8(target->path) + ": " + removed.error());
+      entries.pop_back();
+      if (progress) progress(total - entries.size(), total);
+    }
+    const auto remaining = Inspect(target->path);
+    if (!remaining.ok() || remaining.value()) {
+      return Outcome::Error("Cannot confirm removal of " + PathToUtf8(target->path) +
+          (remaining.ok() ? "" : ": " + remaining.error()));
+    }
+  }
+  return Outcome::Ok(targets.size());
+}
+
 Result<void> PatchFolder::BeginWorkspace() {
   if (impl_->workspace) return Result<void>::Error("A patch workspace is already in use");
   if (auto checked = CheckChain(impl_->root); !checked.ok()) return checked;
@@ -1107,14 +1200,7 @@ Result<std::unique_ptr<PatchFolder>> OpenPatchFolder(const fs::path& selection, 
       state->recoveryOnly = true;
       return Outcome::Ok(std::move(folder));
     }
-    for (const auto& [name, directory] : {std::pair{L"Stock Game", true},
-        std::pair{L"mods", true}, std::pair{L"ModOrganizer.exe", false}}) {
-      const auto marker = folder->Inspect(name);
-      if (!marker.ok()) return Outcome::Error(marker.error());
-      if (!marker.value() || marker.value()->directory != directory) {
-        return Outcome::Error("Choose the modlist root containing Stock Game, mods and ModOrganizer.exe");
-      }
-    }
+    if (auto layout = folder->CheckLayout(); !layout.ok()) return Outcome::Error(layout.error());
     return Outcome::Ok(std::move(folder));
   };
   const bool stockName = PathTextEqual(normalized.value().filename().native(), L"Stock Game");

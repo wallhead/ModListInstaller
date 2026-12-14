@@ -64,11 +64,14 @@ function Finish-Package([string]$Package, [long]$PayloadSize, [switch]$Legacy) {
     }
 }
 
-function Invoke-PatchCase([string]$Package, [string]$Expected = 'success') {
+function Invoke-PatchCase([string]$Package, [string]$Expected = 'success', [switch]$Manual) {
     $logPath = Join-Path $Package 'logs\modlist-patch-installer.log'
     $previous = if (Test-Path -LiteralPath $logPath) { [IO.File]::ReadAllText($logPath) } else { '' }
     $arguments = @('--archive', $Package)
-    if ($Expected -eq 'keep-unlisted') { $arguments += 'keep-unlisted' }
+    if ($Manual) {
+        if ($Expected -eq 'success') { $arguments += 'manual' } else { $arguments += 'manual-failure' }
+    }
+    elseif ($Expected -eq 'keep-unlisted') { $arguments += 'keep-unlisted' }
     elseif ($Expected -ne 'success') { $arguments += 'failure' }
     $lines = & $Runner @arguments
     if ($LASTEXITCODE -ne 0) { throw "Patch workflow smoke failed: $Package" }
@@ -89,7 +92,16 @@ function Invoke-PatchCase([string]$Package, [string]$Expected = 'success') {
     if ($Expected -like '*SHA256 mismatch*' -and $saved -notmatch '(?s)Original files restored.*SHA256 mismatch') {
         throw 'Saved log did not record the SHA-256 failure and completed rollback'
     }
-    if ($Expected -in @('success', 'keep-unlisted')) {
+    if ($Manual) {
+        if ($saved -notmatch 'mode=manual' -or
+            $saved -match 'PATCH_INSPECT|Unpacking archive|Archive verified|Patch applied|Replacing files') {
+            throw "Manual mode started an automatic operation: $saved"
+        }
+        if ($Expected -eq 'success' -and $saved -notmatch 'Manual cleanup: 2 removed, 1 already missing') {
+            throw "Manual mode did not report the expected deletion counts: $saved"
+        }
+    }
+    elseif ($Expected -in @('success', 'keep-unlisted')) {
         if ($saved -notmatch 'manifest_sha256=[0-9a-f]{64}' -or
             $saved -notmatch 'open_ms=\d+ .*extract_ms=\d+ .*final_verify_ms=\d+' -or
             $saved -notmatch 'Archive verified 1/' -or $saved -notmatch 'Patch applied') {
@@ -153,6 +165,7 @@ try {
             }
             Finish-Package $package $payloadSize
             Invoke-PatchCase $package
+            Invoke-PatchCase $package -Manual
         }
     }
 
@@ -173,8 +186,10 @@ try {
     Copy-Item -LiteralPath (Join-Path $WorkRoot '7z-single\PatchSample.7z') -Destination $legacy
     Finish-Package $legacy $payloadSize -Legacy
     Invoke-PatchCase $legacy
+    Invoke-PatchCase $legacy -Manual
     [IO.File]::AppendAllText((Join-Path $legacy 'for delete.txt'), "`r`n\enblocal.ini", $encoding)
     Invoke-PatchCase $legacy 'for delete\.txt does not match'
+    Invoke-PatchCase $legacy 'for delete\.txt does not match' -Manual
 
     $inline = Join-Path $WorkRoot 'inline-cases'
     Copy-Item -LiteralPath (Join-Path $WorkRoot '7z-single') -Destination $inline -Recurse

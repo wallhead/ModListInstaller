@@ -37,6 +37,8 @@ struct NativeTheme {
 
 struct NativeInstallerLayout {
   D2D1_RECT_F driveCombo{};
+  D2D1_RECT_F automaticMode{};
+  D2D1_RECT_F manualMode{};
   D2D1_RECT_F installFrame{};
   D2D1_RECT_F installEdit{};
   D2D1_RECT_F browseButton{};
@@ -54,6 +56,7 @@ struct NativeInstallerViewState {
   std::wstring title;
   std::wstring version;
   std::wstring unpackNote;
+  std::wstring patchWarning;
   std::wstring installFolderLabel;
   std::wstring finalPathLabel;
   std::wstring finalInstallFolder;
@@ -66,6 +69,7 @@ enum class NativeButtonStyle {
   Input,
   Primary,
   Danger,
+  Selected,
 };
 
 class NativeInstallerView {

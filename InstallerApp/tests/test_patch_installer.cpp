@@ -165,6 +165,106 @@ void SelectTheModernRoot() {
   Require(!OpenPatchFolder(f.root, f.root / L"Stock Game").ok(), "Patch package inside the target accepted");
 }
 
+void WriteManualPackage(const Fixture& f, std::string_view paths) {
+  // The download itself is deliberately unavailable to the manual workflow.
+  Put(f.package / L"manifest.json", std::string(R"({
+    "schema":"modlist-manifest-chunks-v1","archive_name":"Example",
+    "hash":{"algorithm":"sha256","chunk_size":32768},
+    "files":[{"path":"Example.7z","size":1,
+      "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "chunks":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}],
+    "delete_paths":)") + std::string(paths) + "}");
+}
+
+void ManualCleanupOnlyRemovesListedEntries() {
+  Fixture f;
+  auto ticket = f.Target();
+  WriteManualPackage(f, R"(["mods/Retired Mod","Stock Game/Data/obsolete.ini","absent/file.ini"])");
+  fs::create_directories(f.root / L"mods\\Retired Mod\\empty\\nested");
+  Put(f.package / L"for delete.txt", "\\profiles\n");
+  PatchOptions options;
+  options.mode = PatchMode::Manual;
+  int progress = -1;
+  std::string log;
+  options.progress = [&](int percent, const std::string&) { progress = percent; };
+  options.log = [&](std::string_view line) { log.append(line).append("\n"); };
+  const auto result = ApplyPatch(*ticket, options);
+  Require(result.succeeded && progress == 100, "Manual cleanup required extraction: " + result.detail);
+  Require(!fs::exists(f.root / L"mods\\Retired Mod"), "Manual cleanup retained the listed directory");
+  Require(!fs::exists(f.root / L"Stock Game\\Data\\obsolete.ini"), "Manual cleanup retained the listed file");
+  Require(Get(f.root / L"Stock Game\\Data\\unchanged.bsa") == "unrelated game data", "Unlisted file changed");
+  Require(Get(f.root / L"profiles\\V5.4 NO-LORE\\saves\\keep.ess") == "unrelated save", "Stray text list was used");
+  Require(Get(f.root / L"enblocal.ini") == "old settings", "Manual cleanup replaced settings");
+  Require(!fs::exists(f.root / kWorkFolder) && result.recoveryFolder.empty(), "Manual cleanup left a workspace");
+  Require(log.find("already missing") != std::string::npos && log.find("Patch applied") == std::string::npos,
+      "Manual cleanup skipped missing-path reporting or claimed to install an update");
+  Require(ApplyPatch(*ticket, options).succeeded, "Repeating cleanup failed when all paths were absent");
+  WriteManualPackage(f, "[]");
+  Require(ApplyPatch(*ticket, options).succeeded, "An empty list should still permit manual extraction");
+}
+
+void ManualChecksAllPathsBeforeDeleting() {
+  Fixture f;
+  auto ticket = f.Target();
+  PatchOptions options;
+  options.mode = PatchMode::Manual;
+  for (const auto* paths : {R"(["enblocal.ini","../outside/keep.txt"])",
+                            R"(["enblocal.ini",".modlist-patch/recovery.txt"])",
+                            R"(["enblocal.ini","mods/Retired Mod","mods/Retired Mod/textures"])"}) {
+    WriteManualPackage(f, paths);
+    Require(!ApplyPatch(*ticket, options).succeeded, "Unsafe manual deletion list accepted");
+    f.BaselineIntact();
+  }
+  WriteManualPackage(f, R"(["enblocal.ini","mods/Retired Mod"])");
+  {
+    HeldFixtureFile lock(f.root / L"mods\\Retired Mod\\textures\\old.dds", FILE_SHARE_READ);
+    const auto blocked = ApplyPatch(*ticket, options);
+    Require(!blocked.succeeded && blocked.detail.find("Retired Mod") != std::string::npos,
+            "A locked nested file did not stop cleanup with its path: " + blocked.detail);
+    f.BaselineIntact();
+  }
+  f.Junction(f.root / L"mods\\Retired Mod\\redirected");
+  Require(!ApplyPatch(*ticket, options).succeeded, "Manual deletion followed a junction");
+  f.BaselineIntact();
+  Require(!fs::exists(f.root / kWorkFolder), "Manual preflight left a workspace");
+}
+
+void ManualCleanupHonoursRecoveryAndStop() {
+  Fixture f;
+  auto ticket = f.Target();
+  WriteManualPackage(f, R"(["mods/Retired Mod","enblocal.ini"])");
+  PatchOptions options;
+  options.mode = PatchMode::Manual;
+  std::atomic_bool cancel{false};
+  options.cancelRequested = &cancel;
+  options.progress = [&](int, const std::string&) { cancel = true; };
+  auto stopped = ApplyPatch(*ticket, options);
+  Require(!stopped.succeeded && stopped.cancelled, "Manual cleanup ignored cancellation");
+  f.BaselineIntact();
+  options.progress = {};
+  cancel = false;
+  const auto existing = f.root / kWorkFolder / L"recovery.txt";
+  Put(existing, "PENDING");
+  const auto recovery = ApplyPatch(*ticket, options);
+  Require(!recovery.succeeded && recovery.recoveryFolder == existing.parent_path(),
+          "Manual cleanup ignored a pending patch recovery");
+  Require(Get(existing) == "PENDING", "Manual cleanup altered existing recovery");
+  f.BaselineIntact();
+}
+
+void ManualCleanupRechecksConfirmedRoot() {
+  Fixture f;
+  auto ticket = f.Target();
+  WriteManualPackage(f, R"(["enblocal.ini"])");
+  fs::rename(f.root / L"ModOrganizer.exe", f.root / L"renamed.exe");
+  PatchOptions options;
+  options.mode = PatchMode::Manual;
+  const auto result = ApplyPatch(*ticket, options);
+  Require(!result.succeeded && result.detail.find("ModOrganizer.exe") != std::string::npos,
+          "Cleanup ran after the confirmed folder lost its modlist markers");
+  f.BaselineIntact();
+}
+
 void DeleteBeforeExtractAndMerge() {
   Fixture f;
   auto ticket = f.Target();
@@ -431,9 +531,11 @@ void PatchLogDoesNotFollowRedirectedPaths() {
 int wmain(int argc, wchar_t** argv) {
   try {
     if (argc == 3 || argc == 4) {
-      Require(std::wstring_view(argv[1]) == L"--archive", "Usage: --archive <package> [failure|keep-unlisted]");
+      Require(std::wstring_view(argv[1]) == L"--archive",
+              "Usage: --archive <package> [failure|keep-unlisted|manual|manual-failure]");
       const auto mode = argc == 4 ? std::wstring_view(argv[3]) : L"";
-      Require(mode.empty() || mode == L"failure" || mode == L"keep-unlisted", "Unknown archive test mode");
+      const bool manual = mode == L"manual" || mode == L"manual-failure";
+      Require(mode.empty() || mode == L"failure" || mode == L"keep-unlisted" || manual, "Unknown archive test mode");
       Fixture f;
       auto ticket = OpenPatchFolder(f.root / L"Stock Game", fs::path(argv[2]));
       Require(ticket.ok(), ticket.error());
@@ -446,6 +548,7 @@ int wmain(int argc, wchar_t** argv) {
         reader.emplace(f.root / L"mods\\Retired Mod\\textures\\old.dds", FILE_SHARE_READ | FILE_SHARE_DELETE);
       }
       PatchOptions options;
+      if (manual) options.mode = PatchMode::Manual;
       options.progress = [](int percent, const std::string& status) { std::cout << percent << "% " << status << '\n'; };
       options.log = [&](std::string_view line) {
         if (line.starts_with("Folder move blocked")) usedFallback = true;
@@ -456,11 +559,19 @@ int wmain(int argc, wchar_t** argv) {
       options.diagnostics = [&](std::string_view line) { if (!log.value()->Append(line)) saved = false; };
       auto result = ApplyPatch(*ticket.value(), options);
       Require(saved, "A saved patch log write failed");
-      if (mode == L"failure") {
+      if (mode == L"failure" || mode == L"manual-failure") {
         Require(!result.succeeded, "Bad package succeeded");
         f.BaselineIntact();
         Require(!fs::exists(f.root / kWorkFolder), "Rejected package left recovery unexpectedly");
         std::cout << "PASS bad package rejected: " << result.detail << '\n';
+      } else if (manual) {
+        Require(result.succeeded, result.detail);
+        Require(!fs::exists(f.root / L"mods\\Retired Mod") && !fs::exists(f.root / L"Stock Game\\Data\\obsolete.ini"),
+                "Manual mode did not remove the listed paths");
+        Require(!fs::exists(f.root / L"Stock Game\\Data\\patch.esp") &&
+                Get(f.root / L"enblocal.ini") == "old settings", "Manual mode installed the payload");
+        Require(!fs::exists(f.root / kWorkFolder) && result.recoveryFolder.empty(), "Manual mode left a workspace");
+        std::cout << "PASS manual deletion only; archive not installed\n";
       } else {
         Require(result.succeeded, result.detail);
         Require(!mode.empty() || usedFallback, "Real archive run did not exercise the directory fallback");
@@ -482,6 +593,10 @@ int wmain(int argc, wchar_t** argv) {
       {"quoted and Unicode delete paths", ParseQuotedPaths},
       {"invalid delete paths", RejectUnsafePaths},
       {"new-layout root resolution", SelectTheModernRoot},
+      {"manual cleanup without archive extraction", ManualCleanupOnlyRemovesListedEntries},
+      {"manual cleanup preflight rejects unsafe and locked paths", ManualChecksAllPathsBeforeDeleting},
+      {"manual cleanup respects recovery and cancellation", ManualCleanupHonoursRecoveryAndStop},
+      {"manual cleanup rechecks the confirmed modlist", ManualCleanupRechecksConfirmedRoot},
       {"delete first, then merge", DeleteBeforeExtractAndMerge},
       {"rollback after extraction failure", RestoreWhenExtractionFails},
       {"backup a blocked directory file by file", [] { BackUpAnOpenDirectoryFileByFile(false); }},

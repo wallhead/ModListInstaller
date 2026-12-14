@@ -30,8 +30,13 @@ the modlist root. It does not support the old MO2-inside-game layout.
 ## Apply
 
 Close Skyrim, MO2, and other apps that write to the modlist. Keep the patch
-package outside the modlist. The patcher finds `Stock Game` through the Skyrim
-registry, confirms its parent, and can also accept a manual selection.
+package outside the modlist. Confirm the modlist found through the Skyrim
+registry or browse to its root. Confirming the folder or changing the mode
+does not start the update.
+
+### Automatic update (default)
+
+Leave **Автоматически** selected and click **Обновить**.
 
 Listed items are removed from the modlist first. Then the archive is verified
 and unpacked into a private staging folder, and the files are moved into place
@@ -58,6 +63,23 @@ remaining originals. Check the recovery path shown by the app before another
 run. Do not restore backups over a completed patch whose record ends
 with `COMMITTED`. The patcher does not automatically adopt or clear a leftover
 workspace.
+
+### Manual fallback
+
+Only use **Вручную** if automatic installation fails. Resolve any pending
+recovery first. Make sure the complete archive is available and test it in
+7-Zip before deleting anything. Manual mode reads the manifest and deletion
+list, but does not check the archive, unpack it, or copy replacement files.
+
+1. Check the confirmed modlist path and select **Вручную**.
+2. Click **Удалить по списку**. This permanently deletes the listed files
+   and directories, including their contents, without backup or rollback.
+   Missing paths are skipped. If cleanup stops, already deleted items stay
+   deleted. Fix the reported problem and retry cleanup before continuing.
+3. After successful cleanup, use 7-Zip to extract the archive (open the
+   first volume for a split archive). Copy the extracted contents into the
+   folder containing `ModOrganizer.exe`, replacing matching files. Do not
+   introduce another top-level folder.
 
 ## Build and Test
 

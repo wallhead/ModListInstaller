@@ -2,8 +2,10 @@
 
 #include "patch/PatchDeletePaths.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -35,6 +37,7 @@ public:
   const std::filesystem::path& Root() const;
   const std::filesystem::path& Package() const;
   bool RecoveryOnly() const;
+  Result<void> CheckLayout() const;
   Result<std::optional<PatchEntry>> Inspect(const std::filesystem::path& relative) const;
   Result<std::vector<PatchChild>> List(const std::filesystem::path& relative) const;
   Result<PatchEntry> MakeDirectory(const std::filesystem::path& relative);
@@ -43,6 +46,8 @@ public:
                       const std::filesystem::path& destination, unsigned long* renameError = nullptr,
                       bool requireEmptyDirectory = false);
   Result<void> RemoveEmptyDirectory(const std::filesystem::path& relative, const PatchEntry& expected);
+  Result<size_t> DeleteListed(std::span<const std::filesystem::path> paths,
+      const std::atomic_bool* cancel, const std::function<void(size_t, size_t)>& progress);
 
   Result<void> BeginWorkspace();
   Result<void> WriteRecovery(std::string_view bytes);

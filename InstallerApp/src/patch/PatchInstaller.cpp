@@ -539,6 +539,7 @@ static PatchOutcome ApplyPatchImpl(PatchFolder& folder, const PatchOptions& opti
   try {
     if (Cancelled(options)) return failure("Patch cancelled");
     if (auto recovery = ExistingWorkspace(folder)) return std::move(*recovery);
+    if (auto layout = folder.CheckLayout(); !layout.ok()) return failure(layout.error());
     const auto manifestPath = folder.Package() / "manifest.json";
     std::string manifestHash;
     const auto manifest = ManifestLoader().LoadFromFile(manifestPath, options.diagnostics ? &manifestHash : nullptr);
@@ -549,6 +550,26 @@ static PatchOutcome ApplyPatchImpl(PatchFolder& folder, const PatchOptions& opti
           " chunk_bytes=" + std::to_string(manifest.value().hashChunkSize) +
           " unpacked_bytes=" + std::to_string(manifest.value().unpackedSize);
     });
+    const auto deletions = ReadDeletions(manifest.value(), folder.Package());
+    if (!deletions.ok()) return failure(deletions.error());
+    LogDetails(options, [&] { return "Delete list: " + std::to_string(deletions.value().size()) + " path(s)"; });
+    if (options.mode == PatchMode::Manual) {
+      Stage(options, 0, "Manual cleanup: checking listed paths (no backup or extraction)");
+      int lastPercent = -1;
+      const auto removed = folder.DeleteListed(deletions.value(), options.cancelRequested,
+          [&](size_t done, size_t total) {
+            const auto percent = static_cast<int>(99 * done / total);
+            if (percent != lastPercent) Notify(options, percent, "Removing listed paths");
+            lastPercent = percent;
+          });
+      if (!removed.ok()) return failure(removed.error());
+      LogDetails(options, [&] {
+        return "Manual cleanup: " + std::to_string(removed.value()) + " removed, " +
+            std::to_string(deletions.value().size() - removed.value()) + " already missing";
+      });
+      Stage(options, 100, "Manual cleanup completed; archive not extracted");
+      return {true, false, {}, {}};
+    }
     if (!PipelinedSevenZipExtractor::CanUse(manifest.value())) {
       return failure("Patch requires a current chunk-verified 7z or ZIP package");
     }
@@ -558,9 +579,6 @@ static PatchOutcome ApplyPatchImpl(PatchFolder& folder, const PatchOptions& opti
           (archive ? " | Volumes: " + std::to_string(archive->volumeCount) + " | " + FormatPatchBytes(archive->bytes) : "") +
           (manifest.value().unpackedSize > 0 ? " | Unpacked: " + FormatPatchBytes(manifest.value().unpackedSize) : "");
     });
-    const auto deletions = ReadDeletions(manifest.value(), folder.Package());
-    if (!deletions.ok()) return failure(deletions.error());
-    LogDetails(options, [&] { return "Delete list: " + std::to_string(deletions.value().size()) + " path(s)"; });
     std::error_code spaceError;
     const auto space = fs::space(folder.Root(), spaceError);
     const auto needed = ExtractionSpaceRequirement(manifest.value().unpackedSize);
@@ -665,7 +683,8 @@ PatchOutcome ApplyPatch(PatchFolder& folder, const PatchOptions& options) {
   const auto started = Clock::now();
   LogFormatted(options.diagnostics, [&] {
     return "PATCH_RUN start pid=" + std::to_string(GetCurrentProcessId()) +
-        " build_id=" + std::string(BuildIdentity());
+        " build_id=" + std::string(BuildIdentity()) +
+        (options.mode == PatchMode::Manual ? " mode=manual" : " mode=automatic");
   });
   LogFormatted(options.diagnostics, [&] { return "Selected modlist: " + PathToUtf8(folder.Root()); });
   auto result = ApplyPatchImpl(folder, options);
