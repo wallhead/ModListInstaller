@@ -211,6 +211,42 @@ void TestManifestVolumeSelection() {
          "A chunked manifest missing its first volume must fail before CLI fallback");
 }
 
+void TestAmbiguousPackerArchives() {
+  const auto hash = Sha256::HexDigest("abc");
+  const auto file = [&](const std::string& name) {
+    return R"({"path":")" + name + R"(","size":3,"sha256":")" + hash +
+           R"(","chunks":[")" + hash + R"("]})";
+  };
+  const auto load = [&](const std::string& files) {
+    return ManifestLoader().LoadFromString(
+        R"({"schema":"modlist-manifest-chunks-v1","hash":{"algorithm":"sha256","chunk_size":3},"files":[)" +
+        files + "]}");
+  };
+  for (const std::string whole : {"Pack.zip", "Pack.7z"}) {
+    Expect(load(file(whole)).ok(), "A standalone archive should load");
+    for (const auto* suffix : {".1", ".01", ".001", ".0001", ".02"}) {
+      const auto part = whole + suffix;
+      for (bool wholeFirst : {true, false}) {
+        const auto result = load(wholeFirst ? file(whole) + "," + file(part) : file(part) + "," + file(whole));
+        Expect(!result.ok() && result.error().find(part) != std::string::npos &&
+                   result.error().find(whole) != result.error().rfind(whole),
+               "Ambiguous archive error must identify both names, in either order");
+      }
+    }
+  }
+#ifdef _WIN32
+  Expect(!load(file("Dir/Pack.ZIP") + "," + file("dir/pACK.zip.01")).ok(),
+         "Case differences hid ambiguous archives");
+#endif
+  Expect(load(file("Pack.zip") + "," + file("Other.zip.01")).ok(),
+         "Unrelated files should not conflict");
+  auto legacy = ValidManifestJson(hash);
+  legacy.insert(legacy.find('[', legacy.find("\"files\"")) + 1, file("modpack.7z") + ",");
+  const auto explicitChoice = ManifestLoader().LoadFromString(legacy);
+  Expect(explicitChoice.ok() && explicitChoice.value().extract.firstArchivePart == "modpack.7z.001",
+         "Legacy manifests with an explicit archive must remain supported");
+}
+
 void TestTwoDigitVolumeGrowth() {
   Manifest manifest;
   manifest.extract.firstArchivePart = "Pack.zip.01";
@@ -1487,6 +1523,7 @@ int main() {
     TestManifestLoader();
     TestPackerManifestLoader();
     TestManifestVolumeSelection();
+    TestAmbiguousPackerArchives();
     TestTwoDigitVolumeGrowth();
 #ifdef _WIN32
     TestMixedCaseVolumeNames();

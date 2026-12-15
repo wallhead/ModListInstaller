@@ -630,6 +630,29 @@ void ManifestOnlySelectionAndAmbiguity() {
   Require(!std::filesystem::exists(ambiguous / "manifest.json"), "Ambiguous set wrote a manifest");
 }
 
+void ManifestOnlyRejectsWholeAndSplitCopies() {
+  auto config = Config("manifest-whole-and-split");
+  config.archiveFirst = false;
+  for (const auto* suffix : {L".1", L".01", L".001", L".0001", L".02"}) {
+    config.archiveName = std::wstring(L"\u0421\u0431\u043e\u0440\u043a\u0430") + suffix;
+    const auto package = PackageFolder(config);
+    const auto whole = config.archiveName + L".ZIP";
+    auto part = config.archiveName + L".zip" + suffix;
+    part.front() = L'\u0441';
+    WriteFile(package / whole, "current");
+    WriteFile(package / part, "old");
+    WriteFile(package / "manifest.json", "previous manifest");
+    DrainMessages();
+    g_messages.clear();
+    Require(!WriteManifest(g_testWindow, config, 0), "Manifest Only accepted both whole and split archives");
+    DrainMessages();
+    Require(std::any_of(g_messages.begin(), g_messages.end(), [&](const auto& text) {
+      return text.find(whole) != std::wstring::npos && text.find(part) != std::wstring::npos;
+    }), "Archive conflict did not identify both filenames");
+    Require(ReadFile(package / "manifest.json") == "previous manifest", "Archive conflict replaced live manifest");
+  }
+}
+
 void CyrillicManifestUsesUtf8AndKnownHashes() {
   auto config = Config("cyrillic-manifest");
   config.archiveFirst = false;
@@ -1873,6 +1896,7 @@ int wmain(int argc, wchar_t* argv[]) {
         {"missing installer rejection", MissingInstallerDoesNotFallBackToRuntimeFiles},
         {"Manifest Only root paths, filtering and known SHA-256 hashes", ManifestOnlyUsesFlatRootAndRealArchiveName},
         {"Manifest Only archive selection and ambiguity", ManifestOnlySelectionAndAmbiguity},
+        {"Manifest Only rejects whole and split copies", ManifestOnlyRejectsWholeAndSplitCopies},
         {"Cyrillic manifest UTF-8 bytes and known hashes", CyrillicManifestUsesUtf8AndKnownHashes},
         {"name-scoped cleanup preserves unrelated outputs", CleanupIsNameScopedAndPreservesDirectories},
         {"missing package cleanup", MissingPackageCleanupIsHarmless},

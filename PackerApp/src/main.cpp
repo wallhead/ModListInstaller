@@ -11,6 +11,7 @@
 
 #include "resource.h"
 #include "PatchManifestResource.h"
+#include "common/PathText.h"
 #include "manifest/Json.h"
 #include "patch/PatchDeletePaths.h"
 
@@ -1068,7 +1069,7 @@ std::vector<ArchiveSet> FindArchiveSets(const std::filesystem::path& folder) {
     }
 
     auto existing = std::find_if(sets.begin(), sets.end(), [&](const ArchiveSet& set) {
-      return Lower(set.baseName) == Lower(*baseName);
+      return modlist::PathTextEqual(set.baseName, *baseName);
     });
     if (existing == sets.end()) {
       ArchiveSet set;
@@ -1107,7 +1108,7 @@ std::optional<ArchiveSet> SelectArchiveSet(HWND hwnd, const PackerConfig& config
   if (!config.archiveName.empty()) {
     std::vector<ArchiveSet> namedMatches;
     for (const auto& set : sets) {
-      if (Lower(set.archiveName) == Lower(config.archiveName)) {
+      if (modlist::PathTextEqual(set.archiveName, config.archiveName)) {
         namedMatches.push_back(set);
       }
     }
@@ -1175,6 +1176,15 @@ bool WriteManifest(HWND hwnd, const PackerConfig& config, uint64_t unpackedSize,
   const auto& files = archiveSet->files;
   if (files.empty()) {
     PostLog(hwnd, L"No archive parts found in: " + PackageFolder(config).wstring());
+    return false;
+  }
+  const auto whole = std::find_if(files.begin(), files.end(), [&](const auto& file) {
+    return modlist::PathTextEqual(file.filename().native(), archiveSet->baseName);
+  });
+  if (whole != files.end() && files.size() > 1) {
+    const auto& part = whole == files.begin() ? files[1] : files.front();
+    PostLog(hwnd, L"Ambiguous archive: found both " + whole->filename().wstring() + L" and " +
+        part.filename().wstring() + L". Keep only one archive set before generating the manifest.");
     return false;
   }
 

@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <utility>
@@ -188,11 +189,14 @@ std::optional<size_t> VolumeNumber(std::string_view suffix) {
   return number;
 }
 
-bool SameArchiveBase(const std::filesystem::path& left, const std::filesystem::path& right) {
+int CompareArchiveBases(const std::filesystem::path& left, const std::filesystem::path& right) {
 #ifdef _WIN32
-  return PathTextEqual(left.generic_wstring(), right.generic_wstring());
+  const auto a = left.generic_wstring();
+  const auto b = right.generic_wstring();
+  return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(),
+                              static_cast<int>(b.size()), TRUE) - CSTR_EQUAL;
 #else
-  return left == right;
+  return left.compare(right);
 #endif
 }
 
@@ -229,20 +233,34 @@ Result<std::string> ReadArchiveName(const JsonValue& root,
   return Result<std::string>::Ok(std::move(name));
 }
 
-std::filesystem::path SelectFirstArchivePart(const std::vector<ManifestFile>& files) {
+Result<std::filesystem::path> SelectFirstArchivePart(const std::vector<ManifestFile>& files) {
+  using Selection = Result<std::filesystem::path>;
+  // Only chunked packages infer their input. Never guess which of two copies is current.
+  const auto less = [](const auto& a, const auto& b) { return CompareArchiveBases(a, b) < 0; };
+  std::set<std::filesystem::path, decltype(less)> wholeNames(less);
   const ManifestFile* wholeArchive = nullptr;
-  const ManifestFile* splitArchive = nullptr;
   for (const auto& file : files) {
-    if (const auto split = SplitVolumePath(file.path)) {
-      if (VolumeNumber(split->suffix) == 1) return file.path;
-      if (splitArchive == nullptr) splitArchive = &file;
-    } else if (wholeArchive == nullptr && IsArchiveBase(file.path)) {
-      wholeArchive = &file;
+    if (IsArchiveBase(file.path)) {
+      wholeNames.insert(file.path);
+      if (!wholeArchive) wholeArchive = &file;
     }
   }
-  if (wholeArchive != nullptr) return wholeArchive->path;
-  if (splitArchive != nullptr) return splitArchive->path;
-  return files.empty() ? std::filesystem::path{} : files.front().path;
+  const ManifestFile* firstVolume = nullptr;
+  const ManifestFile* anyVolume = nullptr;
+  for (const auto& file : files) {
+    const auto split = SplitVolumePath(file.path);
+    if (!split) continue;
+    if (const auto whole = wholeNames.find(split->base); whole != wholeNames.end()) {
+      return Selection::Error("Ambiguous archive: both " + GenericPathToUtf8(*whole) + " and " +
+          GenericPathToUtf8(file.path) + " are listed. Keep only one archive set and regenerate the manifest.");
+    }
+    if (!firstVolume && VolumeNumber(split->suffix) == 1) firstVolume = &file;
+    if (!anyVolume) anyVolume = &file;
+  }
+  if (firstVolume) return Selection::Ok(firstVolume->path);
+  if (wholeArchive) return Selection::Ok(wholeArchive->path);
+  if (anyVolume) return Selection::Ok(anyVolume->path);
+  return Selection::Ok(files.front().path);
 }
 
 Result<Manifest> ParsePackerManifest(const JsonValue& root) {
@@ -290,7 +308,9 @@ Result<Manifest> ParsePackerManifest(const JsonValue& root) {
     manifest.unpackedSize = static_cast<uint64_t>(unpackedSize->AsNumber());
   }
 
-  manifest.extract.firstArchivePart = SelectFirstArchivePart(manifest.files);
+  auto first = SelectFirstArchivePart(manifest.files);
+  if (!first.ok()) return Result<Manifest>::Error(first.error());
+  manifest.extract.firstArchivePart = std::move(first.value());
   if (manifest.extract.firstArchivePart.empty() || !IsSafeManifestRelativePath(manifest.extract.firstArchivePart)) {
     return Result<Manifest>::Error("Unable to infer a safe archive file from packer manifest");
   }
@@ -331,7 +351,7 @@ Result<ManifestArchive> SelectManifestArchive(const Manifest& manifest) {
   std::vector<NumberedVolume> numbered;
   for (const auto& file : manifest.files) {
     auto volume = SplitVolumePath(file.path);
-    if (!volume || !SameArchiveBase(split->base, volume->base)) continue;
+    if (!volume || CompareArchiveBases(split->base, volume->base) != 0) continue;
     const auto number = VolumeNumber(volume->suffix);
     if (!number) {
       return Selection::Error("Invalid archive volume number: " + GenericPathToUtf8(file.path));
