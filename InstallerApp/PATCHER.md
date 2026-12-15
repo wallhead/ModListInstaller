@@ -57,12 +57,28 @@ and any recovery path. **Открыть лог** opens the file. If the package
 folder cannot be written to safely, the log goes to the user's installer
 cache instead; the log pane shows its actual path.
 
-After an ordinary failure, the patcher attempts to restore the originals. On
-interruption or a blocked restore, it keeps `.modlist-patch\recovery.txt` and any
-remaining originals. Check the recovery path shown by the app before another
-run. Do not restore backups over a completed patch whose record ends
-with `COMMITTED`. The patcher does not automatically adopt or clear a leftover
-workspace.
+The Russian status line shows elapsed time and counts actual replacement files,
+not backup moves or directory creation. After success, **Открыть папку сборки**
+opens the updated modlist and **Закрыть** exits. The time shown is for this run.
+
+After a failure the patcher attempts to restore the originals. A successful
+rollback is reported explicitly. For access errors, close the game and MO2,
+check write permissions, then choose **Повторить**. When available, **Вручную**
+only switches modes; it does not delete anything. **Открыть лог** shows details.
+
+### Interrupted automatic updates
+
+Reopen the patcher and confirm the same modlist. If `.modlist-patch` exists,
+the patcher checks its recovery journal before allowing another update.
+**Восстановить** is offered only when the recorded file identities and paths
+can be reconciled with the files on disk. Cancelling the prompt makes no changes.
+
+Restoration rechecks the plan, restores missing originals without overwriting
+existing files, and retains the journal and staging data in a separate
+`.modlist-patch-restored-<id>` folder. Confirm the modlist again before updating.
+An interrupted restore can be checked again. If files were partially published,
+the journal is damaged, or a path conflicts, keep the workspace and send the
+log to the maintainer. Never restore old backups over a committed update.
 
 ### Manual fallback
 
@@ -80,6 +96,9 @@ list, but does not check the archive, unpack it, or copy replacement files.
    first volume for a split archive). Copy the extracted contents into the
    folder containing `ModOrganizer.exe`, replacing matching files. Do not
    introduce another top-level folder.
+
+The completion dialog keeps the instructions visible while **Открыть папку с архивом**
+and **Открыть папку сборки** open the two folders in Explorer.
 
 ## Build and Test
 

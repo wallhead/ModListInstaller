@@ -34,9 +34,9 @@ bool Cancelled(const PatchOptions& options) {
   return options.cancelRequested && options.cancelRequested->load();
 }
 
-void Notify(const PatchOptions& options, int percent, std::string_view status) noexcept {
+void Notify(const PatchOptions& options, int percent, const PatchProgress& status) noexcept {
   if (options.progress) {
-    try { options.progress(percent, std::string(status)); } catch (...) {}
+    try { options.progress(percent, status); } catch (...) {}
   }
 }
 
@@ -58,8 +58,8 @@ void LogDetails(const PatchOptions& options, Format format) noexcept {
   LogFormatted(options.log, std::move(format));
 }
 
-void Stage(const PatchOptions& options, int percent, std::string_view status) noexcept {
-  Notify(options, percent, status);
+void Stage(const PatchOptions& options, int percent, PatchStage stage, std::string_view status) noexcept {
+  Notify(options, percent, {stage});
   Log(options, status);
 }
 
@@ -256,9 +256,10 @@ Result<void> CollectPatchEntries(PatchFolder& folder, const fs::path& source,
 }
 
 struct Change {
+  enum Kind { Backup, CreateDirectoryEntry, PublishFile };
   fs::path from, to;
   PatchEntry entry;
-  bool directoryCreation = false;
+  Kind kind = Backup;
   bool applied = false;
   bool requireEmptyDirectory = false;
 };
@@ -268,31 +269,43 @@ public:
   Changes(PatchFolder& folder, const PatchOptions& options) : folder_(folder), options_(options) {}
 
   void Backup(const fs::path& relative, const PatchEntry& entry) {
-    Move(relative, NextBackupSlot(), entry);
+    entries_.push_back({relative, NextBackupSlot(), entry});
   }
   size_t BackupCount() const { return backupIndex_; }
-  void Directory(const fs::path& path) { entries_.push_back({{}, path, {}, true, false}); }
-  void Move(const fs::path& from, const fs::path& to, const PatchEntry& entry) {
-    entries_.push_back({from, to, entry, false, false});
+  bool HasAppliedChanges() const { return next_ != 0; }
+  void Directory(const fs::path& path) { entries_.push_back({{}, path, {}, Change::CreateDirectoryEntry}); }
+  void Publish(const fs::path& path, const PatchEntry& entry) {
+    entries_.push_back({kPayload / path, path, entry, Change::PublishFile});
+    ++publishCount_;
   }
+
+  const fs::path& ProblemPath() const { return problemPath_; }
 
   Result<void> Apply() {
     // Persist the batch before the first mutation. In-process rollback knows
     // exactly which moves completed; a crash leaves the plan and original data.
     const auto saved = WritePlan(std::span<const Change>(entries_).subspan(next_));
     if (!saved.ok()) return saved;
+    const auto total = publishCount_;
+    size_t done = 0;
+    ProgressThrottle throttle;
+    if (total) Notify(options_, 92, {PatchStage::Replacing, 0, total});
     while (next_ < entries_.size()) {
       if (Cancelled(options_)) return Result<void>::Error("Patch cancelled");
       auto& change = entries_[next_];
-      if (change.directoryCreation) {
+      if (change.kind == Change::CreateDirectoryEntry) {
         auto made = folder_.MakeDirectory(change.to);
-        if (!made.ok()) return Result<void>::Error("Cannot create " + PathToUtf8(change.to) + ": " + made.error());
+        if (!made.ok()) {
+          problemPath_ = change.to;
+          return Result<void>::Error("Cannot create " + PathToUtf8(change.to) + ": " + made.error());
+        }
         change.entry = made.value();
       } else {
         unsigned long renameError = 0;
         const auto moved = folder_.Rename(change.from, change.entry, change.to, &renameError,
                                           change.requireEmptyDirectory);
         if (!moved.ok()) {
+          problemPath_ = change.kind == Change::PublishFile ? change.to : change.from;
           const auto detail = "Cannot move " + PathToUtf8(change.from) + " to " +
               PathToUtf8(change.to) + ": " + moved.error();
           if (change.entry.directory && !change.requireEmptyDirectory && IsTransientMoveError(renameError)) {
@@ -308,6 +321,7 @@ public:
                     " entries individually";
               });
               change.requireEmptyDirectory = true;
+              problemPath_.clear();
               entries_.insert(entries_.begin() + static_cast<std::vector<Change>::difference_type>(next_),
                               std::make_move_iterator(moves.begin()), std::make_move_iterator(moves.end()));
               continue;
@@ -318,6 +332,12 @@ public:
       }
       change.applied = true;
       ++next_;
+      if (change.kind == Change::PublishFile) {
+        ++done;
+        if (total <= 100 || throttle.ShouldReport(done == total)) {
+          Notify(options_, 92 + static_cast<int>(done * 6 / total), {PatchStage::Replacing, done, total});
+        }
+      }
     }
     return Result<void>::Ok();
   }
@@ -326,11 +346,11 @@ public:
     std::string firstError;
     for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
       if (!it->applied) continue;
-      const auto restored = it->directoryCreation
+      const auto restored = it->kind == Change::CreateDirectoryEntry
           ? folder_.RemoveEmptyDirectory(it->to, it->entry)
           : folder_.Rename(it->to, it->entry, it->from);
       if (!restored.ok() && firstError.empty()) {
-        firstError = "Could not restore " + PathToUtf8(it->directoryCreation ? it->to : it->from) +
+        firstError = "Could not restore " + PathToUtf8(it->kind == Change::CreateDirectoryEntry ? it->to : it->from) +
                      ": " + restored.error();
       }
     }
@@ -343,7 +363,7 @@ private:
   Result<void> WritePlan(std::span<const Change> changes) {
     std::string planned;
     for (const auto& change : changes) {
-      if (change.directoryCreation) {
+      if (change.kind == Change::CreateDirectoryEntry) {
         planned += "MKDIR\t" + GenericPathToUtf8(change.to) + "\n";
       } else {
         planned += "MOVE\t" + GenericPathToUtf8(change.from) + "\t" +
@@ -374,16 +394,18 @@ private:
     std::vector<Change> moves;
     moves.reserve(children.size());
     for (auto child = children.rbegin(); child != children.rend(); ++child) {
-      moves.push_back({std::move(child->name), NextBackupSlot(), child->entry, false, false, child->entry.directory});
+      moves.push_back({std::move(child->name), NextBackupSlot(), child->entry, Change::Backup, false, child->entry.directory});
     }
     return Outcome::Ok(std::move(moves));
   }
 
   PatchFolder& folder_;
   const PatchOptions& options_;
+  fs::path problemPath_;
   std::vector<Change> entries_;
   size_t next_ = 0;
   size_t backupIndex_ = 0;
+  size_t publishCount_ = 0;
 };
 
 Result<void> PlanRemovals(PatchFolder& folder, std::span<const fs::path> deletions,
@@ -426,7 +448,7 @@ Result<void> PlanOverlay(PatchFolder& folder, Changes& changes, const PatchOptio
       if (!existing.value()) changes.Directory(item.name);
     } else {
       if (existing.value()) changes.Backup(item.name, *existing.value());
-      changes.Move(kPayload / item.name, item.name, item.entry);
+      changes.Publish(item.name, item.entry);
     }
   }
   return Result<void>::Ok();
@@ -444,7 +466,7 @@ PatchOutcome ApplyPatchTransaction(PatchFolder& folder, std::span<const fs::path
   bool recordingCommit = false;
   auto run = [&]() -> Result<void> {
     if (!extract) return Result<void>::Error("No patch archive extractor");
-    Stage(options, 0, "Checking paths to remove");
+    Stage(options, 0, PatchStage::Checking, "Checking paths to remove");
     const auto deletionsPlanned = PlanRemovals(folder, deletions, changes, options);
     if (!deletionsPlanned.ok()) return deletionsPlanned;
     LogDetails(options, [&] {
@@ -455,28 +477,24 @@ PatchOutcome ApplyPatchTransaction(PatchFolder& folder, std::span<const fs::path
     const auto work = folder.BeginWorkspace();
     if (!work.ok()) return work;
     ownsWorkspace = true;
-    const auto pending = folder.WriteRecovery(
-        "Modlist patch recovery v1\nPENDING\nRoot: " + PathToUtf8(folder.Root()) +
-        "\nMOVE rows describe planned operations, which may not all have run.\n"
-        "For file-by-file backups, restore original directories before their children.\n"
-        "Original entries are in originals/. Do not restore if this record ends with COMMITTED.\n");
+    const auto pending = folder.WriteRecovery(RecoveryHeader(folder.Root()));
     if (!pending.ok()) return pending;
     for (const auto& directory : {kOriginals, kPayload}) {
       const auto made = folder.MakeDirectory(directory);
       if (!made.ok()) return Result<void>::Error(made.error());
     }
-    Stage(options, 5, "Removing listed paths");
+    Stage(options, 5, PatchStage::Saving, "Removing listed paths");
     const auto removed = changes.Apply();
     if (!removed.ok()) return removed;
     if (Cancelled(options)) return Result<void>::Error("Patch cancelled");
-    Stage(options, 10, "Verifying and unpacking the patch");
+    Stage(options, 10, PatchStage::Extracting, "Verifying and unpacking the patch");
     const auto extracted = extract(folder.Root() / kPayload);
     if (!extracted.ok()) return extracted;
     if (Cancelled(options)) return Result<void>::Error("Patch cancelled");
-    Stage(options, 91, "Checking the destination before replacing files");
+    Stage(options, 91, PatchStage::Planning, "Checking the destination before replacing files");
     const auto overlay = PlanOverlay(folder, changes, options);
     if (!overlay.ok()) return overlay;
-    Stage(options, 92, "Replacing files with the unpacked patch");
+    Stage(options, 92, PatchStage::Replacing, "Replacing files with the unpacked patch");
     const auto published = changes.Apply();
     if (!published.ok()) return published;
     if (Cancelled(options)) return Result<void>::Error("Patch cancelled");
@@ -506,10 +524,10 @@ PatchOutcome ApplyPatchTransaction(PatchFolder& folder, std::span<const fs::path
         "Originals were kept.\n" + error, workspace};
   }
   if (!committed) {
-    Stage(options, 92, "Restoring the original files");
+    Stage(options, 0, PatchStage::Restoring, "Restoring the original files");
     auto restored = changes.Restore();
     if (!restored.ok()) {
-      return {false, Cancelled(options), error + "\n" + restored.error(), workspace};
+      return {false, Cancelled(options), error + "\n" + restored.error(), workspace, false, changes.ProblemPath()};
     }
     const auto record = folder.WriteRecovery("RESTORED\n");
     if (!record.ok()) {
@@ -517,24 +535,25 @@ PatchOutcome ApplyPatchTransaction(PatchFolder& folder, std::span<const fs::path
     }
     Log(options, "Original files restored");
   }
-  if (committed) Stage(options, 97, "Cleaning up the patch workspace");
+  if (committed) Stage(options, 99, PatchStage::Finishing, "Cleaning up the patch workspace");
   else Log(options, "Cleaning up the patch workspace");
   const auto cleared = folder.DiscardWorkspace();
   if (!cleared.ok()) {
-    if (committed) Stage(options, 100, "Patch applied; temporary files retained");
+    if (committed) Stage(options, 100, PatchStage::Complete, "Patch applied; temporary files retained");
     return {committed, !committed && Cancelled(options),
         (committed ? "Patch applied; could not remove temporary files: " : error + "\n") +
         cleared.error(), workspace};
   }
-  if (committed) Stage(options, 100, "Patch applied");
-  return {committed, !committed && Cancelled(options), committed ? "Patch applied" : error, {}};
+  if (committed) Stage(options, 100, PatchStage::Complete, "Patch applied");
+  return {committed, !committed && Cancelled(options), committed ? "Patch applied" : error, {},
+          !committed && changes.HasAppliedChanges(), changes.ProblemPath()};
 }
 
 static PatchOutcome ApplyPatchImpl(PatchFolder& folder, const PatchOptions& options) {
   const auto failure = [&](const std::string& detail) {
     return PatchOutcome{false, Cancelled(options), detail, {}};
   };
-  Stage(options, 0, "Checking the patch package");
+  Stage(options, 0, PatchStage::Checking, "Checking the patch package");
   LogDetails(options, [&] { return "Patch package: " + PathToUtf8(folder.Package()); });
   try {
     if (Cancelled(options)) return failure("Patch cancelled");
@@ -554,20 +573,21 @@ static PatchOutcome ApplyPatchImpl(PatchFolder& folder, const PatchOptions& opti
     if (!deletions.ok()) return failure(deletions.error());
     LogDetails(options, [&] { return "Delete list: " + std::to_string(deletions.value().size()) + " path(s)"; });
     if (options.mode == PatchMode::Manual) {
-      Stage(options, 0, "Manual cleanup: checking listed paths (no backup or extraction)");
+      Stage(options, 0, PatchStage::ManualCheck, "Manual cleanup: checking listed paths (no backup or extraction)");
       int lastPercent = -1;
+      fs::path problem;
       const auto removed = folder.DeleteListed(deletions.value(), options.cancelRequested,
           [&](size_t done, size_t total) {
             const auto percent = static_cast<int>(99 * done / total);
-            if (percent != lastPercent) Notify(options, percent, "Removing listed paths");
+            if (percent != lastPercent) Notify(options, percent, {PatchStage::Removing, done, total});
             lastPercent = percent;
-          });
-      if (!removed.ok()) return failure(removed.error());
+          }, problem);
+      if (!removed.ok()) return {false, Cancelled(options), removed.error(), {}, false, problem};
       LogDetails(options, [&] {
         return "Manual cleanup: " + std::to_string(removed.value()) + " removed, " +
             std::to_string(deletions.value().size() - removed.value()) + " already missing";
       });
-      Stage(options, 100, "Manual cleanup completed; archive not extracted");
+      Stage(options, 100, PatchStage::Complete, "Manual cleanup completed; archive not extracted");
       return {true, false, {}, {}};
     }
     if (!PipelinedSevenZipExtractor::CanUse(manifest.value())) {
@@ -654,14 +674,8 @@ static PatchOutcome ApplyPatchImpl(PatchFolder& folder, const PatchOptions& opti
           if (!throttle.ShouldReport()) return;
           const int percent = 10 + std::min(verificationPercent, extractionPercent) * 81 / 100;
           const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - extractStartedAt);
-          auto status = "Verification " + std::to_string(verificationPercent) + "% | Unpacking " +
-                        std::to_string(extractionPercent) + "%";
           const auto speed = elapsed.count() > 0 ? validatedBytes / static_cast<uint64_t>(elapsed.count()) : 0;
-          if (speed > 0) {
-            status += " | " + FormatPatchBytes(speed) + "/s";
-          }
-          status += " | Elapsed " + std::to_string(elapsed.count()) + "s";
-          Notify(options, percent, status);
+          Notify(options, percent, {PatchStage::Extracting, 0, 0, verificationPercent, extractionPercent, speed});
         } catch (...) {
           // An optional observer must not interrupt the archive reader.
         }

@@ -40,6 +40,7 @@
 #endif
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -88,6 +89,12 @@ constexpr UINT kExtractionPlanMessage = WM_APP + 7;
 #ifdef MODLIST_PATCH_INSTALLER
 constexpr int kAutomaticMode = 1021;
 constexpr int kManualMode = 1022;
+constexpr int kShowPackage = 1023;
+constexpr int kShowModlist = 1024;
+constexpr int kShowRecovery = 1025;
+constexpr int kRestoreOriginals = 1026;
+constexpr int kChooseManual = 1027;
+constexpr int kClosePatchApp = 1028;
 constexpr wchar_t kPatchTitle[] = L"Modlist Patch Installer";
 constexpr wchar_t kPatchIdle[] = L"Выберите папку сборки";
 constexpr wchar_t kManualWarning[] = L"Использовать, только если у вас ошибки при автоматической установке!!!";
@@ -1074,6 +1081,13 @@ void RecreateUiFonts(HWND hwnd) {
   g_labelFont = labelFont;
 }
 
+struct DialogAction {
+  int id;
+  std::wstring label;
+  int width;
+  std::function<void(HWND)> onClick = {};
+};
+
 struct ThemedDialogData {
   std::wstring title;
   std::wstring message;
@@ -1081,6 +1095,8 @@ struct ThemedDialogData {
   int result = IDCANCEL;
   HWND disabledOwner = nullptr;
   HFONT messageFont = nullptr;
+  std::vector<DialogAction> actions;
+  int actionWidth = 0;
 };
 
 void SetThemedMessageFont(HWND dialog, ThemedDialogData* data) {
@@ -1171,7 +1187,11 @@ LRESULT CALLBACK ThemedDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
       GetClientRect(hwnd, &client);
       LayoutThemedMessage(hwnd, client.right, client.bottom);
       SetWindowTextW(messageControl, text.c_str());
-      if (data != nullptr && data->confirmation) {
+      if (data != nullptr && !data->actions.empty()) {
+        for (const auto& action : data->actions) {
+          if (!CreateButton(hwnd, action.id, action.label.c_str(), 0, 0, 1, 1)) return -1;
+        }
+      } else if (data != nullptr && data->confirmation) {
         CreateButton(hwnd, IDYES, UiText("button_yes", L"Да").c_str(), 0, 0, 96, 32);
         CreateButton(hwnd, IDNO, UiText("button_no", L"Нет").c_str(), 0, 0, 96, 32);
       } else {
@@ -1200,7 +1220,16 @@ LRESULT CALLBACK ThemedDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
       const int gap = MulDiv(8, dpi, 96);
       const int y = height - bottom - buttonHeight;
       LayoutThemedMessage(hwnd, width, height);
-      if (data != nullptr && data->confirmation) {
+      if (data != nullptr && !data->actions.empty()) {
+        const int gaps = (static_cast<int>(data->actions.size()) - 1) * gap;
+        const int space = std::min(MulDiv(data->actionWidth, dpi, 96), std::max(1, width - gaps - gap * 2));
+        int x = (width - space - gaps) / 2;
+        for (const auto& action : data->actions) {
+          const int w = MulDiv(action.width, space, data->actionWidth);
+          MoveWindow(GetDlgItem(hwnd, action.id), x, y, w, buttonHeight, TRUE);
+          x += w + gap;
+        }
+      } else if (data != nullptr && data->confirmation) {
         const int groupWidth = buttonWidth * 2 + gap;
         const int x = (width - groupWidth) / 2;
         MoveWindow(GetDlgItem(hwnd, IDNO), x, y, buttonWidth, buttonHeight, TRUE);
@@ -1245,6 +1274,14 @@ LRESULT CALLBACK ThemedDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
     }
     case WM_COMMAND: {
       const int id = LOWORD(wParam);
+      if (data && HIWORD(wParam) == BN_CLICKED) {
+        for (const auto& action : data->actions) {
+          if (id != action.id) continue;
+          if (action.onClick) action.onClick(hwnd);
+          else EndThemedDialog(hwnd, id);
+          return 0;
+        }
+      }
       if (id == IDOK || id == IDYES || id == IDNO || id == IDCANCEL) {
 #ifdef MODLIST_PATCH_INSTALLER
         EndThemedDialog(hwnd, id);
@@ -1282,7 +1319,8 @@ LRESULT CALLBACK ThemedDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
 int ShowThemedMessage(HWND owner,
                       const std::wstring& title,
                       const std::wstring& message,
-                      bool confirmation = false) {
+                      bool confirmation = false,
+                      std::vector<DialogAction> actions = {}) {
   if (owner != nullptr && !IsWindow(owner)) owner = nullptr;
   const bool ownerMinimized = owner != nullptr && IsIconic(owner);
   AppendAppLog(L"UI: opening themed message; owner minimized=" +
@@ -1318,12 +1356,15 @@ int ShowThemedMessage(HWND owner,
   data.title = title;
   data.message = message;
   data.confirmation = confirmation;
+  data.actions = std::move(actions);
+  for (const auto& action : data.actions) data.actionWidth += action.width;
 #ifndef MODLIST_PATCH_INSTALLER
   data.result = confirmation ? IDNO : IDOK;
 #endif
 
   const UINT dpi = owner != nullptr ? GetDpiForWindow(owner) : GetDpiForSystem();
-  RECT windowRect{0, 0, MulDiv(480, static_cast<int>(dpi), 96),
+  const int dialogWidth = std::max(480, data.actionWidth + 32 + static_cast<int>(data.actions.size()) * 8);
+  RECT windowRect{0, 0, MulDiv(dialogWidth, static_cast<int>(dpi), 96),
                   MulDiv(250, static_cast<int>(dpi), 96)};
   constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
   AdjustWindowRectExForDpi(&windowRect, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
@@ -1372,7 +1413,7 @@ int ShowThemedMessage(HWND owner,
   ShowWindow(dialog, SW_SHOW);
   SetForegroundWindow(dialog);
   SetActiveWindow(dialog);
-  SetFocus(GetDlgItem(dialog, confirmation ? IDNO : IDOK));
+  SetFocus(GetDlgItem(dialog, confirmation ? IDNO : GetDlgItem(dialog, IDOK) ? IDOK : kThemedMessageText));
   UpdateWindow(dialog);
   AppendAppLog(L"UI: themed message shown; x=" + std::to_wstring(x) +
                L"; y=" + std::to_wstring(y));
@@ -3772,31 +3813,104 @@ void UnpackOnly(HWND hwnd) {
   std::thread(RunUnpackWorker, hwnd, *archive, unpackFolder).detach();
 }
 
-void OpenLogFile() {
+void OpenLogFile(HWND owner = g_mainWindow) {
 #ifdef MODLIST_PATCH_INSTALLER
   if (g_patchLogPath.empty()) return;
-  const auto opened = ShellExecuteW(g_mainWindow, L"open", g_patchLogPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  const auto opened = ShellExecuteW(owner, L"open", g_patchLogPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   if (reinterpret_cast<INT_PTR>(opened) <= 32) {
-    ShowThemedMessage(g_mainWindow, kPatchTitle,
+    ShowThemedMessage(owner, kPatchTitle,
         L"Не удалось открыть журнал:\n" + PathToDisplay(g_patchLogPath));
   }
 #else
   const auto path = AppLogPath();
-  ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  ShellExecuteW(owner, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #endif
 }
 
 #ifdef MODLIST_PATCH_INSTALLER
 using PatchTicket = std::unique_ptr<modlist::patch::PatchFolder>;
+using modlist::patch::PatchStage;
+using modlist::patch::PatchProgress;
+using modlist::patch::PatchOutcome;
 
 bool g_patchSelecting = false;
 PatchTicket g_patchFolder;
 std::thread g_patchWorker;
 std::mutex g_patchUpdateMutex;
 int g_patchPercent = 0;
-std::wstring g_patchStatus;
+PatchProgress g_patchProgress{PatchStage::Checking};
+std::chrono::steady_clock::time_point g_patchStarted;
 std::vector<std::wstring> g_patchLogLines;
 std::optional<modlist::patch::PatchOutcome> g_patchOutcome;
+
+std::wstring PatchStatusText(const PatchProgress& state) {
+  const auto count = [&]() -> std::wstring {
+    if (!state.total) return L"…";
+    return L": " + std::to_wstring(state.done) + L" из " + std::to_wstring(state.total);
+  };
+  switch (state.stage) {
+    case PatchStage::Checking: return L"Проверка файлов обновления…";
+    case PatchStage::Saving: return L"Сохранение исходных файлов…";
+    case PatchStage::Planning: return L"Проверка папки сборки…";
+    case PatchStage::Replacing: return L"Замена файлов" + count();
+    case PatchStage::Finishing: return L"Завершение обновления…";
+    case PatchStage::Restoring: return L"Восстановление исходных файлов" + count();
+    case PatchStage::ManualCheck: return L"Проверка списка удаления…";
+    case PatchStage::Removing: return L"Удаление по списку" + count();
+    case PatchStage::RecoveryCheck: return L"Проверка возможности восстановления…";
+    case PatchStage::Complete: return L"Готово";
+    case PatchStage::Extracting: {
+      auto text = L"Проверка " + std::to_wstring(state.verified) + L"% | Распаковка " +
+          std::to_wstring(state.extracted) + L"%";
+      if (state.bytesPerSecond) text += L" | " + FormatBytes(state.bytesPerSecond) + L"/с";
+      return text;
+    }
+  }
+  return {};
+}
+
+DialogAction FolderAction(int id, const wchar_t* label, const std::filesystem::path& folder) {
+  return {id, label, 198, [folder](HWND popup) {
+    const auto attributes = GetFileAttributesW(folder.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        reinterpret_cast<INT_PTR>(ShellExecuteW(popup, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+      ShowThemedMessage(popup, kPatchTitle, L"Не удалось открыть папку:\n" + PathToDisplay(folder));
+    }
+  }};
+}
+
+std::wstring PatchErrorText(const PatchOutcome& result, bool manual) {
+  const auto& reason = result.detail;
+  const auto has = [&](std::string_view text) { return reason.find(text) != std::string::npos; };
+  if (result.cancelled) return manual ? L"Удаление остановлено." : L"Обновление остановлено.";
+  if (has("Windows error 5)") || has("Windows error 32)") || has("Windows error 33)") ||
+      has("read-only item")) {
+    std::wstring error = manual ? L"Не удалось удалить" : L"Не удалось обновить";
+    if (!result.problemPath.empty()) error += L" «" + PathToDisplay(result.problemPath) + L"».";
+    else error += L" файлы сборки.";
+    return error + L"\n\nЗакройте игру, Mod Organizer 2 и другие программы, которые используют файлы сборки. "
+                   L"Проверьте права на запись и повторите попытку.";
+  }
+  if (has("SHA256 mismatch") || has("archive volume") || has("Archive volume") ||
+      has("Cannot read the patch archive")) {
+    return L"Не удалось проверить архив обновления. Убедитесь, что все части архива скачаны и лежат рядом "
+           L"с патчером. Перехешируйте торрент и повторите попытку.";
+  }
+  if (has("Ambiguous archive")) return L"В manifest.json указаны и целый архив, и его части. "
+      L"Запросите исправленный пакет обновления у автора сборки.";
+  if (has("manifest") || has("Manifest") || has("for delete.txt") || has("delete-list")) {
+    return L"Не удалось прочитать данные обновления. Проверьте, что файл manifest.json находится "
+           L"рядом с патчером и относится к этому обновлению.";
+  }
+  if (has("free space")) return L"Недостаточно места для распаковки обновления. Освободите место на диске сборки.";
+  if (has("Manual cleanup cannot delete")) return L"Нельзя удалить «" + PathToDisplay(result.problemPath) +
+      L"»: без этого элемента патчер не распознает сборку. Файлы не удалены. Обратитесь к автору обновления.";
+  if (has("modlist root")) return L"Выберите папку сборки с ModOrganizer.exe, Stock Game и mods.";
+  if (has("path limit")) return L"Слишком длинный путь. Переместите сборку ближе к корню диска.";
+  return manual ? L"Не удалось завершить удаление. Откройте журнал, чтобы узнать причину."
+                : L"Не удалось применить обновление. Откройте журнал, чтобы узнать причину.";
+}
 
 PatchTicket FindRegisteredPatchFolder(const std::filesystem::path& package) {
   constexpr wchar_t key[] = L"SOFTWARE\\Bethesda Softworks\\Skyrim Special Edition";
@@ -3849,8 +3963,12 @@ PatchTicket ChoosePatchFolder(HWND hwnd, bool tryRegistry) {
 
   auto opened = modlist::patch::OpenPatchFolder(*selected, package);
   if (!opened.ok()) {
+    const auto& reason = opened.error();
+    const auto hint = reason.find("overlap") != std::string::npos
+        ? L"Переместите папку обновления с архивом и патчером за пределы сборки."
+        : L"Выберите папку сборки с ModOrganizer.exe, Stock Game и mods на локальном диске.";
     ShowThemedMessage(hwnd, kPatchTitle, L"Не удалось открыть папку сборки:\n«" +
-        PathToDisplay(*selected) + L"»\n\n" + Widen(opened.error()));
+        PathToDisplay(*selected) + L"»\n\n" + hint);
     return {};
   }
   if (ConfirmPatchFolder(hwnd, *opened.value()) == IDYES) return std::move(opened.value());
@@ -3899,6 +4017,8 @@ void StartPatchLog(const modlist::patch::PatchFolder& folder) {
   }
 }
 
+void StartPatch(HWND hwnd, std::string recoveryDigest = {});
+
 void SelectPatchFolder(HWND hwnd, bool tryRegistry) {
   if (g_workerRunning || g_patchSelecting || g_installCompleted) return;
   g_patchSelecting = true;
@@ -3911,34 +4031,40 @@ void SelectPatchFolder(HWND hwnd, bool tryRegistry) {
   SetText(g_installEdit, path);
   SendUiPath(L"installFolder", path);
   ShowPatchReady(hwnd);
+  if (g_patchFolder->RecoveryOnly()) StartPatch(hwnd);
 }
 
-void StartPatch(HWND hwnd) {
+void StartPatch(HWND hwnd, std::string recoveryDigest) {
   if (!g_patchFolder || g_workerRunning || g_patchSelecting || g_installCompleted) return;
+  const bool recovering = g_patchFolder->RecoveryOnly();
+  if (!recovering && !recoveryDigest.empty()) return;
   StartPatchLog(*g_patchFolder);
   AppendLog(L"Папка сборки: «" + PathToDisplay(g_patchFolder->Root()) + L"»");
-  AppendLog(g_patchMode == PatchMode::Manual ? L"Ручной режим: только удаление по списку."
+  AppendLog(recovering ? (recoveryDigest.empty() ? L"Проверка прерванного обновления." : L"Восстановление подтверждено.")
+            : g_patchMode == PatchMode::Manual ? L"Ручной режим: только удаление по списку."
                                             : L"Автоматическое обновление.");
   g_stopRequested = false;
   g_patchPercent = 0;
-  g_patchStatus = g_patchMode == PatchMode::Manual ? L"Проверка списка удаления…" : L"Подготовка обновления…";
+  g_patchStarted = std::chrono::steady_clock::now();
+  g_patchProgress = {recovering ? PatchStage::RecoveryCheck :
+                     g_patchMode == PatchMode::Manual ? PatchStage::ManualCheck : PatchStage::Checking};
   g_patchLogLines.clear();
-  SendUiProgress(0, g_patchStatus);
+  SendUiProgress(0, PatchStatusText(g_patchProgress));
 
   if (SetTimer(hwnd, kPatchPollTimer, 100, nullptr) != 0) {
     try {
       // The confirmed folder remains pinned across retries; selection is locked until join.
-      g_patchWorker = std::thread([folder = g_patchFolder.get(), mode = g_patchMode]() {
+      g_patchWorker = std::thread([folder = g_patchFolder.get(), mode = g_patchMode,
+                                   digest = std::move(recoveryDigest)]() {
         modlist::patch::PatchOutcome outcome;
         try {
           modlist::patch::PatchOptions options;
           options.mode = mode;
           options.cancelRequested = &g_stopRequested;
-          options.progress = [](int percent, const std::string& status) {
-            auto text = Widen(status);
+          options.progress = [](int percent, const PatchProgress& status) {
             std::lock_guard lock(g_patchUpdateMutex);
             g_patchPercent = percent;
-            if (!text.empty()) g_patchStatus = std::move(text);
+            g_patchProgress = status;
           };
           options.log = [](std::string_view line) {
             SavePatchLog(line);
@@ -3947,7 +4073,8 @@ void StartPatch(HWND hwnd) {
             g_patchLogLines.push_back(std::move(text));
           };
           if (g_patchLogFile) options.diagnostics = SavePatchLog;
-          outcome = modlist::patch::ApplyPatch(*folder, options);
+          outcome = folder->RecoveryOnly() ? modlist::patch::RecoverPatch(*folder, digest, options)
+                                           : modlist::patch::ApplyPatch(*folder, options);
         } catch (const std::exception& error) {
           outcome.detail = error.what();
         } catch (...) {
@@ -3977,58 +4104,144 @@ void RequestPatchStop(HWND hwnd) {
   AppendLog(g_statusText);
 }
 
+void ReleasePatchSelection(HWND hwnd) {
+  g_patchFolder.reset();
+  SetText(g_installEdit, L"");
+  SendUiPath(L"installFolder", L"");
+  UpdatePatchControls(hwnd);
+}
+
+void FinishPatch(HWND hwnd, const PatchOutcome& result, int percent, int elapsed) {
+  const auto root = g_patchFolder->Root();
+  const auto package = g_patchFolder->Package();
+  const bool recovering = g_patchFolder->RecoveryOnly();
+  const bool preview = !result.recoveryDigest.empty();
+  const bool pending = !result.recoveryFolder.empty();
+  const bool manual = !recovering && g_patchMode == PatchMode::Manual;
+  g_installCompleted = result.succeeded && !recovering;
+  if ((pending || recovering) && !preview) ReleasePatchSelection(hwnd);
+  else UpdatePatchControls(hwnd);
+
+  std::vector<DialogAction> actions;
+  const auto logButton = [&] {
+    if (!g_patchLogPath.empty()) actions.push_back({kOpenLogButton, L"Открыть лог", 124, OpenLogFile});
+  };
+  const auto modlistButton = [&] {
+    actions.push_back(FolderAction(kShowModlist, L"Открыть папку сборки", root));
+  };
+  std::wstring summary, detail;
+  if (recovering || (pending && !result.succeeded)) {
+    if (result.succeeded) {
+      summary = L"Исходные файлы восстановлены.";
+      detail = summary + L"\nЗаново выберите папку сборки, чтобы запустить обновление.\n\n"
+          L"Рабочие данные сохранены:\n" + PathToDisplay(result.retainedFolder);
+      modlistButton();
+    } else if (preview) {
+      summary = L"Обнаружено прерванное обновление.";
+      detail = summary + L"\n\nВосстановить исходные файлы в папке\n«" + PathToDisplay(root) +
+          L"»?\n\nСуществующие файлы не будут заменены. Рабочие данные сохранятся отдельно.";
+      actions.push_back({kRestoreOriginals, L"Восстановить", 146});
+    } else {
+      summary = result.cancelled ? L"Операция остановлена." : L"Требуется проверка рабочих данных.";
+      if (result.detail == "COMMITTED") {
+        summary = L"Обновление уже применено.";
+        detail = L"Не восстанавливайте старые файлы поверх обновления. Рабочие данные сохранены.";
+      } else if (result.detail == "RESTORED") {
+        detail = L"Исходные файлы уже восстановлены. Рабочие данные сохранены.";
+      } else if (!recovering) {
+        detail = L"Не удалось подтвердить завершение обновления. Не удаляйте резервные копии. "
+                 L"Заново выберите папку сборки для проверки возможности восстановления.";
+      } else if (!result.problemPath.empty()) {
+        detail = L"Не удалось безопасно восстановить «" + PathToDisplay(result.problemPath) +
+            L"». Не удаляйте и не заменяйте файлы вручную. Отправьте журнал автору сборки.";
+      } else {
+        detail = L"Автоматическое восстановление не завершено. Не удаляйте рабочую папку. "
+                 L"Закройте игру и Mod Organizer 2, затем заново выберите папку сборки. "
+                 L"Если ошибка повторится, отправьте журнал автору сборки.";
+      }
+      detail = summary + L"\n\n" + detail + L"\n\n" + PathToDisplay(result.recoveryFolder);
+      actions.push_back(FolderAction(kShowRecovery, L"Рабочая папка", result.recoveryFolder));
+    }
+    if (!result.succeeded) logButton();
+    actions.push_back({IDOK, preview ? L"Отмена" : L"OK", 96});
+  } else if (result.succeeded && manual) {
+    summary = L"Удаление завершено. Распакуйте архив вручную.";
+    detail = kManualInstructions;
+    actions.push_back(FolderAction(kShowPackage, L"Открыть папку с архивом", package));
+    modlistButton();
+    actions.push_back({IDOK, L"OK", 80});
+  } else if (result.succeeded) {
+    summary = L"Обновление успешно установлено!";
+    detail = summary + L"\n\nПапка сборки:\n" + PathToDisplay(root) +
+        L"\n\nВремя установки: " + (elapsed ? FormatEta(elapsed) : L"менее секунды");
+    if (pending) {
+      detail += L"\n\nНе удалось удалить рабочую папку:\n" + PathToDisplay(result.recoveryFolder) +
+                L"\nВосстанавливать старые файлы не нужно.";
+    }
+    modlistButton();
+    actions.push_back({kClosePatchApp, L"Закрыть", 106});
+  } else {
+    summary = result.cancelled ? L"Операция остановлена." :
+        manual ? L"Не удалось завершить удаление." : L"Не удалось применить обновление.";
+    detail = PatchErrorText(result, manual);
+    if (result.originalsRestored) detail += L"\n\nИсходные файлы восстановлены.";
+    if (manual) detail += L"\n\nУже удалённые файлы не восстанавливаются.";
+    actions.push_back({IDRETRY, L"Повторить", 120});
+    if (!manual && !result.cancelled && !result.problemPath.empty()) {
+      actions.push_back({kChooseManual, L"Вручную", 112});
+    }
+    logButton();
+  }
+  SendUiProgress(result.succeeded ? 100 : percent, summary);
+  if (recovering || !result.succeeded) SavePatchLog(result.detail);
+  AppendLog(detail);
+  if (g_patchLogWriteFailed) AppendLogToView(L"Часть журнала не удалось сохранить на диск.");
+  g_patchLogFile.reset();
+  int choice = IDCANCEL;
+  if (!g_closeAfterWorker || manual || pending || recovering || (!result.succeeded && !result.cancelled)) {
+    g_patchSelecting = true;
+    choice = ShowThemedMessage(hwnd, kPatchTitle, detail, false, std::move(actions));
+    g_patchSelecting = false;
+  }
+  if (!IsWindow(hwnd)) return;
+  if (g_closeAfterWorker || choice == kClosePatchApp) {
+    DestroyWindow(hwnd);
+  } else if (preview) {
+    if (choice == kRestoreOriginals) StartPatch(hwnd, result.recoveryDigest);
+    else ReleasePatchSelection(hwnd);
+  } else if (choice == IDRETRY) {
+    StartPatch(hwnd);
+  } else if (choice == kChooseManual) {
+    g_patchMode = PatchMode::Manual;
+    ShowPatchReady(hwnd);
+  }
+}
+
 void PollPatchWorker(HWND hwnd) {
   int percent;
-  std::wstring status;
+  PatchProgress status{PatchStage::Checking};
   std::vector<std::wstring> lines;
   std::optional<modlist::patch::PatchOutcome> outcome;
   {
     std::lock_guard lock(g_patchUpdateMutex);
     percent = g_patchPercent;
-    status = g_patchStatus;
+    status = g_patchProgress;
     lines.swap(g_patchLogLines);
     outcome.swap(g_patchOutcome);
   }
   for (const auto& line : lines) AppendLogToView(line);
+  const auto elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
+      std::chrono::steady_clock::now() - g_patchStarted).count());
   if (!outcome) {
-    SendUiProgress(percent, g_stopRequested ? g_statusText : status);
+    if (g_stopRequested && status.stage != PatchStage::Restoring) return;
+    SendUiProgress(percent, PatchStatusText(status) + L" | Прошло " + FormatEta(elapsed));
     return;
   }
 
   KillTimer(hwnd, kPatchPollTimer);
   g_patchWorker.join();
   g_workerRunning = false;
-  g_installCompleted = outcome->succeeded;
-  UpdatePatchControls(hwnd);
-
-  const bool recovery = !outcome->recoveryFolder.empty();
-  const bool manual = g_patchMode == PatchMode::Manual;
-  std::wstring summary;
-  if (manual) {
-    summary = outcome->succeeded ? L"Удаление завершено. Распакуйте архив вручную."
-        : outcome->cancelled ? L"Удаление остановлено." : L"Не удалось завершить удаление.";
-  } else {
-    summary = outcome->succeeded
-        ? (recovery ? L"Обновление применено, но остались рабочие данные." : L"Обновление завершено!")
-        : (outcome->cancelled ? L"Обновление остановлено." : L"Не удалось применить обновление.");
-  }
-  SendUiProgress(outcome->succeeded ? 100 : percent, summary);
-  std::wstring detail = manual && outcome->succeeded ? kManualInstructions : summary;
-  if (!outcome->detail.empty()) detail += L"\n\n" + Widen(outcome->detail);
-  if (manual && !outcome->succeeded && !recovery) {
-    detail += L"\n\nУже удалённые файлы не восстанавливаются.";
-  }
-  if (recovery) {
-    detail += L"\n\nРабочие данные сохранены в папке:\n«" +
-        PathToDisplay(outcome->recoveryFolder) + L"»";
-  }
-  AppendLog(detail);
-  if (g_patchLogWriteFailed) AppendLogToView(L"Часть журнала не удалось сохранить на диск.");
-  g_patchLogFile.reset();
-  if (!g_closeAfterWorker || manual || recovery || (!outcome->succeeded && !outcome->cancelled)) {
-    ShowThemedMessage(hwnd, kPatchTitle, detail);
-  }
-  if (g_closeAfterWorker && IsWindow(hwnd)) DestroyWindow(hwnd);
+  FinishPatch(hwnd, *outcome, percent, elapsed);
 }
 #endif
 

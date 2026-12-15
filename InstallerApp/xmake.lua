@@ -93,7 +93,7 @@ target("installer_core")
     end)
 
     if is_plat("windows") then
-        add_files("src/paths/FolderCleanup.cpp", "src/patch/PatchInstaller.cpp", "src/patch/PatchDeletePaths.cpp")
+        add_files("src/paths/FolderCleanup.cpp", "src/patch/PatchInstaller.cpp", "src/patch/PatchRecovery.cpp", "src/patch/PatchDeletePaths.cpp")
         add_cxxflags("/W4", "/permissive-", {tools = "cl"})
         add_syslinks("bcrypt", "ole32", "oleaut32", {public = true})
     else

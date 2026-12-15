@@ -186,7 +186,7 @@ void ManualCleanupOnlyRemovesListedEntries() {
   options.mode = PatchMode::Manual;
   int progress = -1;
   std::string log;
-  options.progress = [&](int percent, const std::string&) { progress = percent; };
+  options.progress = [&](int percent, const auto&) { progress = percent; };
   options.log = [&](std::string_view line) { log.append(line).append("\n"); };
   const auto result = ApplyPatch(*ticket, options);
   Require(result.succeeded && progress == 100, "Manual cleanup required extraction: " + result.detail);
@@ -229,6 +229,53 @@ void ManualChecksAllPathsBeforeDeleting() {
   Require(!fs::exists(f.root / kWorkFolder), "Manual preflight left a workspace");
 }
 
+void ManualCleanupProtectsRetryMarkers() {
+  Fixture f;
+  auto ticket = f.Target();
+  PatchOptions options;
+  options.mode = PatchMode::Manual;
+  for (const std::string marker : {"Stock Game", "mods", "ModOrganizer.exe",
+                                   "stock GAME", "MODS", "modorganizer.EXE"}) {
+    for (bool first : {true, false}) {
+      WriteManualPackage(f, first ? R"([")" + marker + R"(","enblocal.ini"])"
+                                  : R"(["enblocal.ini",")" + marker + R"("])");
+      const auto result = ApplyPatch(*ticket, options);
+      Require(!result.succeeded && result.detail.find(marker) != std::string::npos,
+              "Manual cleanup did not reject the required marker: " + marker);
+      f.BaselineIntact();
+      Require(ticket->CheckLayout().ok() && !fs::exists(f.root / kWorkFolder),
+              "Manual cleanup changed the layout on preflight failure");
+    }
+  }
+  const std::vector<fs::path> replace{L"ModOrganizer.exe"};
+  const auto automatic = ApplyPatchTransaction(*ticket, replace, [&](const fs::path& output) {
+    Put(output / L"ModOrganizer.exe", "updated");
+    return Result<void>::Ok();
+  });
+  Require(automatic.succeeded && Get(f.root / L"ModOrganizer.exe") == "updated",
+          "Automatic mode should still be able to replace the executable");
+}
+
+void ManualCleanupResumesAfterPartialDeletion() {
+  Fixture f;
+  auto ticket = f.Target();
+  WriteManualPackage(f, R"(["enblocal.ini","Stock Game/Data/obsolete.ini"])");
+  PatchOptions options;
+  options.mode = PatchMode::Manual;
+  std::atomic_bool cancel{false};
+  options.cancelRequested = &cancel;
+  options.progress = [&](int percent, const auto&) { if (percent > 0) cancel = true; };
+  const auto stopped = ApplyPatch(*ticket, options);
+  const auto settings = f.root / L"enblocal.ini";
+  const auto obsolete = f.root / L"Stock Game\\Data\\obsolete.ini";
+  Require(stopped.cancelled && fs::exists(settings) != fs::exists(obsolete),
+          "Cancellation must interrupt cleanup after exactly one deletion");
+  cancel = false;
+  options.progress = {};
+  Require(ApplyPatch(*ticket, options).succeeded && !fs::exists(settings) && !fs::exists(obsolete),
+          "An ordinary partial cleanup could not resume in the same selection");
+}
+
 void ManualCleanupHonoursRecoveryAndStop() {
   Fixture f;
   auto ticket = f.Target();
@@ -237,7 +284,7 @@ void ManualCleanupHonoursRecoveryAndStop() {
   options.mode = PatchMode::Manual;
   std::atomic_bool cancel{false};
   options.cancelRequested = &cancel;
-  options.progress = [&](int, const std::string&) { cancel = true; };
+  options.progress = [&](int, const auto&) { cancel = true; };
   auto stopped = ApplyPatch(*ticket, options);
   Require(!stopped.succeeded && stopped.cancelled, "Manual cleanup ignored cancellation");
   f.BaselineIntact();
@@ -271,6 +318,14 @@ void DeleteBeforeExtractAndMerge() {
   bool entered = false;
   bool logged = false;
   PatchOptions options;
+  std::vector<size_t> counts;
+  int last = 0;
+  bool increasing = true;
+  options.progress = [&](int percent, const PatchProgress& status) {
+    increasing &= percent >= last;
+    last = percent;
+    if (status.stage == PatchStage::Replacing && status.total == 3) counts.push_back(status.done);
+  };
   options.log = [&](std::string_view) {
     logged = true;
     throw std::runtime_error("simulated log failure");
@@ -287,6 +342,8 @@ void DeleteBeforeExtractAndMerge() {
     return Result<void>::Ok();
   }, options);
   Require(entered && result.succeeded && logged, "Logging must be attempted without interrupting the patch: " + result.detail);
+  Require(increasing && last == 100 && counts == std::vector<size_t>{0,1,2,3},
+          "Replacement counters must count actual files, not directories or backup moves");
   Require(Get(f.root / L"enblocal.ini") == "new settings", "Root file was not replaced");
   Require(Get(f.root / L"Stock Game\\Data\\patch.esp") == "new plugin", "New file was not merged");
   Require(Get(f.root / L"mods\\Retired Mod\\new.txt") == "replacement subtree", "Removed tree was not recreated");
@@ -307,8 +364,102 @@ void RestoreWhenExtractionFails() {
     return Result<void>::Error("simulated 7-Zip failure");
   });
   Require(!result.succeeded && result.detail.find("simulated 7-Zip failure") != std::string::npos, result.detail);
+  Require(result.originalsRestored, "A completed rollback must be reported");
   f.BaselineIntact();
   Require(!fs::exists(f.root / kWorkFolder), "Rollback left staging behind");
+}
+
+void RecoveryAfterInterruptedPatch() {
+  Fixture f;
+  auto ticket = f.Target();
+  const auto workspace = f.root / kWorkFolder;
+  const auto outcome = ApplyPatchTransaction(*ticket, kDeletions, [&](const fs::path& output) {
+    Put(output / L"unfinished.esp", "partial");
+    Put(f.root / L"Stock Game\\Data\\obsolete.ini", "external");
+    return Result<void>::Error("interrupted");
+  });
+  Require(!outcome.originalsRestored && outcome.recoveryFolder == workspace, "Rollback conflict not preserved");
+  ticket.reset();
+  ticket = f.Target();
+  Require(RecoverPatch(*ticket).recoveryDigest.empty(), "Occupied path offered for recovery");
+  fs::rename(f.root / L"Stock Game\\Data\\obsolete.ini", f.home / L"saved-external");
+  auto preview = RecoverPatch(*ticket);
+  Require(!preview.recoveryDigest.empty() && fs::exists(workspace / L"originals\\2"),
+          "Recovery preview failed or changed the original: " + preview.detail);
+  Require(!RecoverPatch(*ticket, "wrong digest").succeeded, "Stale confirmation accepted");
+  ticket = f.Target();
+  const auto restored = RecoverPatch(*ticket, preview.recoveryDigest);
+  Require(restored.succeeded && restored.originalsRestored && !fs::exists(workspace), restored.detail);
+  Require(Get(restored.retainedFolder / L"new\\unfinished.esp") == "partial", "Recovery lost staging data");
+  f.BaselineIntact();
+  Require(!f.Target()->RecoveryOnly(), "Recovered modlist could not be reselected");
+}
+
+void ResumeInterruptedRecovery() {
+  Fixture f;
+  auto ticket = f.Target();
+  const fs::path originals = fs::path(kWorkFolder) / L"originals";
+  Require(ticket->BeginWorkspace().ok() && ticket->MakeDirectory(originals).ok(), "Cannot stage recovery");
+  Require(ticket->WriteRecovery(RecoveryHeader(f.root)).ok(), "Cannot start journal");
+  int slot = 0;
+  for (const fs::path& path : std::vector<fs::path>{L"ModOrganizer.exe", L"mods\\Retired Mod\\textures\\old.dds",
+           L"mods\\Retired Mod\\textures", L"mods\\Retired Mod"}) {
+    const auto entry = ticket->Inspect(path);
+    Require(entry.ok() && entry.value(), "Missing generated recovery fixture");
+    const auto saved = originals / std::to_wstring(++slot);
+    const auto row = "MOVE\t" + path.generic_string() + "\t" + saved.generic_string() + "\t" +
+        std::to_string(entry.value()->volume) + ":" + std::to_string(entry.value()->id) + "\n";
+    Require(ticket->WriteRecovery(row).ok() && ticket->Rename(path, *entry.value(), saved).ok(),
+            "Cannot stage interrupted backup");
+  }
+  auto second = f.Target();
+  Require(RecoverPatch(*second).recoveryDigest.empty(), "Active writer must block recovery");
+  ticket.reset();
+  const auto preview = RecoverPatch(*second);
+  Require(!preview.recoveryDigest.empty(), preview.detail);
+  std::atomic_bool cancel{false};
+  PatchOptions options;
+  options.cancelRequested = &cancel;
+  options.progress = [&](int percent, const auto&) { if (percent > 0) cancel = true; };
+  auto partial = RecoverPatch(*second, preview.recoveryDigest, options);
+  Require(partial.cancelled && fs::exists(f.root / kWorkFolder / L"recovery.txt"), "Interrupted recovery lost its journal");
+  second.reset();
+  auto third = f.Target();
+  auto remaining = RecoverPatch(*third);
+  Require(!remaining.recoveryDigest.empty() && remaining.recoveryDigest != preview.recoveryDigest, remaining.detail);
+  Require(!RecoverPatch(*third, preview.recoveryDigest).succeeded, "Outdated plan was reused");
+  const auto finished = RecoverPatch(*third, remaining.recoveryDigest);
+  Require(finished.succeeded && f.Target()->CheckLayout().ok(), finished.detail);
+  f.BaselineIntact();
+}
+
+void RejectUnsafeRecovery() {
+  Fixture f;
+  const auto work = f.root / kWorkFolder;
+  const auto journal = work / L"recovery.txt";
+  {
+    auto ticket = f.Target();
+    const auto result = ApplyPatchTransaction(*ticket, kDeletions, [&](const fs::path&) {
+      Put(f.root / L"Stock Game\\Data\\obsolete.ini", "external");
+      return Result<void>::Error("interrupted");
+    });
+    Require(!result.recoveryFolder.empty(), "Expected failed rollback");
+  }
+  fs::rename(f.root / L"Stock Game\\Data\\obsolete.ini", f.home / L"other");
+  const auto original = Get(journal);
+  for (const auto& bad : {original + "COMMITTED\n", original + "RESTORED\n",
+          original + "MOVE\t../outside/keep.txt\t.modlist-patch/originals/3\t1:2\n",
+          original.substr(0, original.size()-1), original + "INVALID\n"}) {
+    Put(journal, bad);
+    auto ticket = f.Target();
+    Require(RecoverPatch(*ticket).recoveryDigest.empty(), "Invalid recovery was offered");
+    Require(Get(work / L"originals\\2") == "obsolete ini" && Get(f.home / L"outside\\keep.txt") == "outside",
+            "Recovery inspection altered files");
+  }
+  Put(journal, original);
+  fs::rename(work / L"originals\\2", f.home / L"saved");
+  Put(work / L"originals\\2", "different file");
+  Require(RecoverPatch(*f.Target()).recoveryDigest.empty(), "Replaced backup was accepted");
 }
 
 void BackUpAnOpenDirectoryFileByFile(bool failExtraction) {
@@ -405,6 +556,8 @@ void RestoreWhenReplacementIsLocked() {
   });
   CloseHandle(handle);
   Require(!result.succeeded, "A locked destination was overwritten");
+  Require(result.problemPath == L"z-locked.ini" && result.originalsRestored,
+          "The window needs the actual blocked file and confirmed rollback status");
   f.BaselineIntact();
   Require(Get(f.root / L"z-locked.ini") == "locked original", "Locked file changed");
   Require(!fs::exists(f.root / L"a-new.txt"), "Rollback left a newly published file");
@@ -549,7 +702,7 @@ int wmain(int argc, wchar_t** argv) {
       }
       PatchOptions options;
       if (manual) options.mode = PatchMode::Manual;
-      options.progress = [](int percent, const std::string& status) { std::cout << percent << "% " << status << '\n'; };
+      options.progress = [](int percent, const auto&) { std::cout << percent << "%\n"; };
       options.log = [&](std::string_view line) {
         if (line.starts_with("Folder move blocked")) usedFallback = true;
         if (reader && line == "Verifying and unpacking the patch") reader->Close();
@@ -595,10 +748,15 @@ int wmain(int argc, wchar_t** argv) {
       {"new-layout root resolution", SelectTheModernRoot},
       {"manual cleanup without archive extraction", ManualCleanupOnlyRemovesListedEntries},
       {"manual cleanup preflight rejects unsafe and locked paths", ManualChecksAllPathsBeforeDeleting},
+      {"manual cleanup protects retry markers", ManualCleanupProtectsRetryMarkers},
+      {"manual cleanup resumes after a partial deletion", ManualCleanupResumesAfterPartialDeletion},
       {"manual cleanup respects recovery and cancellation", ManualCleanupHonoursRecoveryAndStop},
       {"manual cleanup rechecks the confirmed modlist", ManualCleanupRechecksConfirmedRoot},
       {"delete first, then merge", DeleteBeforeExtractAndMerge},
       {"rollback after extraction failure", RestoreWhenExtractionFails},
+      {"explicit recovery after interrupted rollback", RecoveryAfterInterruptedPatch},
+      {"resumable recovery with nested folders and missing marker", ResumeInterruptedRecovery},
+      {"unsafe or completed recovery rejected", RejectUnsafeRecovery},
       {"backup a blocked directory file by file", [] { BackUpAnOpenDirectoryFileByFile(false); }},
       {"rollback a file-by-file backup after extraction failure", [] { BackUpAnOpenDirectoryFileByFile(true); }},
       {"locked child stops file-by-file backup with rollback", RollBackOnLockedChildDuringDirectoryFallback},

@@ -38,6 +38,7 @@ public:
   const std::filesystem::path& Package() const;
   bool RecoveryOnly() const;
   Result<void> CheckLayout() const;
+  Result<void> CheckRecoveryLayout(std::span<const PatchChild> pending) const;
   Result<std::optional<PatchEntry>> Inspect(const std::filesystem::path& relative) const;
   Result<std::vector<PatchChild>> List(const std::filesystem::path& relative) const;
   Result<PatchEntry> MakeDirectory(const std::filesystem::path& relative);
@@ -47,11 +48,15 @@ public:
                       bool requireEmptyDirectory = false);
   Result<void> RemoveEmptyDirectory(const std::filesystem::path& relative, const PatchEntry& expected);
   Result<size_t> DeleteListed(std::span<const std::filesystem::path> paths,
-      const std::atomic_bool* cancel, const std::function<void(size_t, size_t)>& progress);
+      const std::atomic_bool* cancel, const std::function<void(size_t, size_t)>& progress,
+      std::filesystem::path& problem);
 
   Result<void> BeginWorkspace();
   Result<void> WriteRecovery(std::string_view bytes);
   Result<void> DiscardWorkspace();
+  Result<std::string> OpenRecoveryRecord();
+  void CloseRecoveryRecord();
+  Result<std::filesystem::path> RetainRecoveryFolder();
 
 private:
   std::unique_ptr<Impl> impl_;

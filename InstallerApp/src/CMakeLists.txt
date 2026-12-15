@@ -36,7 +36,7 @@ else()
 endif()
 
 if(WIN32)
-  target_sources(installer_core PRIVATE paths/FolderCleanup.cpp patch/PatchInstaller.cpp patch/PatchDeletePaths.cpp)
+  target_sources(installer_core PRIVATE paths/FolderCleanup.cpp patch/PatchInstaller.cpp patch/PatchRecovery.cpp patch/PatchDeletePaths.cpp)
   target_link_libraries(installer_core PUBLIC bcrypt ole32 oleaut32)
 endif()
 

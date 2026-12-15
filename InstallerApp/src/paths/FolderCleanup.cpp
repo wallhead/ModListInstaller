@@ -694,6 +694,8 @@ namespace {
 
 constexpr ULONG kSharePatchDirectory = FILE_SHARE_READ | FILE_SHARE_WRITE;
 constexpr ACCESS_MASK kReadPatchDirectory = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+constexpr std::pair<const wchar_t*, bool> kPatchLayout[] = {
+    {L"Stock Game", true}, {L"mods", true}, {L"ModOrganizer.exe", false}};
 
 std::string PatchNtError(const std::string& error, NTSTATUS status, unsigned long* windowsError = nullptr) {
   if (status >= 0) return error;
@@ -892,10 +894,16 @@ Result<std::optional<PatchEntry>> PatchFolder::Inspect(const fs::path& relative)
 }
 
 Result<void> PatchFolder::CheckLayout() const {
-  for (const auto& [name, directory] : {std::pair{L"Stock Game", true},
-      std::pair{L"mods", true}, std::pair{L"ModOrganizer.exe", false}}) {
+  return CheckRecoveryLayout({});
+}
+
+Result<void> PatchFolder::CheckRecoveryLayout(std::span<const PatchChild> pending) const {
+  for (const auto& [name, directory] : kPatchLayout) {
     const auto marker = Inspect(name);
     if (!marker.ok()) return Result<void>::Error(marker.error());
+    if (!marker.value() && std::any_of(pending.begin(), pending.end(), [&](const auto& item) {
+          return PathTextEqual(item.name.native(), name) && item.entry.directory == directory;
+        })) continue;
     if (!marker.value() || marker.value()->directory != directory) {
       return Result<void>::Error("Choose the modlist root containing Stock Game, mods and ModOrganizer.exe");
     }
@@ -1014,12 +1022,24 @@ Result<void> PatchFolder::RemoveEmptyDirectory(const fs::path& relative, const P
 }
 
 Result<size_t> PatchFolder::DeleteListed(std::span<const fs::path> paths,
-    const std::atomic_bool* cancel, const std::function<void(size_t, size_t)>& progress) {
+    const std::atomic_bool* cancel, const std::function<void(size_t, size_t)>& progress, fs::path& problem) {
   using Outcome = Result<size_t>;
+  problem.clear();
   if (RecoveryOnly() || impl_->workspace) return Outcome::Error("Patch workspace is in use");
   if (cancel && cancel->load()) return Outcome::Error("Cleanup cancelled");
   if (auto checked = CheckChain(impl_->root); !checked.ok()) return Outcome::Error(checked.error());
   if (paths.empty()) return Outcome::Ok(0);
+
+  // Manual cleanup cannot roll back a deleted marker if the user stops midway.
+  for (const auto& path : paths) {
+    for (const auto& marker : kPatchLayout) {
+      if (PathTextEqual(path.native(), marker.first)) {
+        problem = path;
+        return Outcome::Error("Manual cleanup cannot delete " + PathToUtf8(path) +
+            ": this entry is required to recognize the modlist on retry.");
+      }
+    }
+  }
 
   // Reserve the same name as automatic updates, but never stage, move or adopt any files.
   NTSTATUS status{};
@@ -1040,7 +1060,10 @@ Result<size_t> PatchFolder::DeleteListed(std::span<const fs::path> paths,
   for (const auto& path : paths) {
     if (cancel && cancel->load()) return Outcome::Error("Cleanup cancelled");
     if (!IsPatchPathAllowed(path)) return Outcome::Error("Unsafe delete-list path: " + PathToUtf8(path));
-    const auto fail = [&](const std::string& reason) { return Outcome::Error(PathToUtf8(path) + ": " + reason); };
+    const auto fail = [&](const std::string& reason) {
+      problem = path;
+      return Outcome::Error(PathToUtf8(path) + ": " + reason);
+    };
     const auto entry = Inspect(path);
     if (!entry.ok()) return fail(entry.error());
     if (!entry.value()) continue;
@@ -1080,7 +1103,10 @@ Result<size_t> PatchFolder::DeleteListed(std::span<const fs::path> paths,
     while (entries.size() > target->first) {
       if (cancel && cancel->load()) return Outcome::Error("Cleanup cancelled");
       const auto removed = DeleteOpened(entries.back());
-      if (!removed.ok()) return Outcome::Error(PathToUtf8(target->path) + ": " + removed.error());
+      if (!removed.ok()) {
+        problem = target->path;
+        return Outcome::Error(PathToUtf8(target->path) + ": " + removed.error());
+      }
       entries.pop_back();
       if (progress) progress(total - entries.size(), total);
     }
@@ -1093,7 +1119,53 @@ Result<size_t> PatchFolder::DeleteListed(std::span<const fs::path> paths,
   return Outcome::Ok(targets.size());
 }
 
+Result<std::string> PatchFolder::OpenRecoveryRecord() {
+  using Outcome = Result<std::string>;
+  if (!RecoveryOnly() || impl_->workspace) return Outcome::Error("Reselect the interrupted modlist first");
+  if (auto check = CheckChain(impl_->root); !check.ok()) return Outcome::Error(check.error());
+  auto work = OpenNativeChild(impl_->root.chain.back().value, kWorkFolder, kReadPatchDirectory,
+      FILE_DIRECTORY_FILE, FILE_OPEN, 0, kSharePatchDirectory, RelativeOpenMode::Synchronous);
+  if (!work.ok()) return Outcome::Error(work.error());
+  const auto identity = ReadPatchEntry(work.value().value, kWorkFolder);
+  if (!identity.ok()) return Outcome::Error(identity.error());
+  // Deny concurrent recovery and refuse a journal still being written by a running patcher.
+  auto record = OpenNativeChild(work.value().value, L"recovery.txt", GENERIC_READ,
+      FILE_NON_DIRECTORY_FILE, FILE_OPEN, 0, 0, RelativeOpenMode::Synchronous);
+  if (!record.ok()) return Outcome::Error(record.error());
+  const auto id = ReadPatchEntry(record.value().value, L"recovery.txt");
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!id.ok() || !GetFileInformationByHandle(record.value().value, &info) || info.nNumberOfLinks != 1 ||
+      info.nFileSizeHigh || !info.nFileSizeLow || info.nFileSizeLow > 64 * 1024 * 1024) {
+    return Outcome::Error("Invalid patch recovery journal");
+  }
+  std::string bytes(info.nFileSizeLow, '\0');
+  DWORD count = 0;
+  if (!ReadFile(record.value().value, bytes.data(), info.nFileSizeLow, &count, nullptr) ||
+      count != info.nFileSizeLow) return Outcome::Error("Cannot read complete recovery journal");
+  impl_->workspace = std::move(work.value());
+  impl_->workspaceIdentity = identity.value();
+  impl_->recovery = std::move(record.value());
+  return Outcome::Ok(std::move(bytes));
+}
+
+void PatchFolder::CloseRecoveryRecord() {
+  if (!RecoveryOnly()) return;
+  impl_->recovery.Close();
+  impl_->workspace.Close();
+}
+
+Result<fs::path> PatchFolder::RetainRecoveryFolder() {
+  if (!RecoveryOnly() || !impl_->workspace || !impl_->recovery)
+    return Result<fs::path>::Error("No recovery record in use");
+  const fs::path name = L".modlist-patch-restored-" + std::to_wstring(impl_->workspaceIdentity.id);
+  CloseRecoveryRecord();
+  const auto moved = Rename(kWorkFolder, impl_->workspaceIdentity, name);
+  if (!moved.ok()) return Result<fs::path>::Error(moved.error());
+  return Result<fs::path>::Ok(Root() / name);
+}
+
 Result<void> PatchFolder::BeginWorkspace() {
+  if (RecoveryOnly()) return Result<void>::Error("Pending recovery is not a fresh patch");
   if (impl_->workspace) return Result<void>::Error("A patch workspace is already in use");
   if (auto checked = CheckChain(impl_->root); !checked.ok()) return checked;
   auto work = OpenNativeChild(impl_->root.chain.back().value, kWorkFolder, kReadPatchDirectory,
@@ -1110,7 +1182,7 @@ Result<void> PatchFolder::BeginWorkspace() {
 }
 
 Result<void> PatchFolder::WriteRecovery(std::string_view bytes) {
-  if (!impl_->workspace) return Result<void>::Error("No owned patch workspace");
+  if (!impl_->workspace || RecoveryOnly()) return Result<void>::Error("No owned patch workspace");
   if (!impl_->recovery) {
     auto record = OpenRelative(impl_->workspace.value, L"recovery.txt", GENERIC_WRITE,
         false, FILE_CREATE);
@@ -1127,7 +1199,7 @@ Result<void> PatchFolder::WriteRecovery(std::string_view bytes) {
 }
 
 Result<void> PatchFolder::DiscardWorkspace() {
-  if (!impl_->workspace) return Result<void>::Error("No owned workspace to clean up");
+  if (!impl_->workspace || RecoveryOnly()) return Result<void>::Error("No owned workspace to clean up");
   impl_->recovery.Close();
   impl_->workspace.Close();
   if (auto checked = CheckChain(impl_->root); !checked.ok()) return checked;
